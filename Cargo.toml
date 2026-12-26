@@ -1,0 +1,50 @@
+[package]
+name = "captionarr"
+version = "1.0.0"
+edition = "2021"
+repository = "https://github.com/sinfrogmedia/captionarr"
+description = "Find, sync and clean up subtitles for your Jellyfin library"
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "signal"] }
+axum = { version = "0.8", features = ["macros"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "query", "form", "native-tls", "charset", "http2", "gzip"] }
+parking_lot = "0.12"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+dotenvy = "0.15"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+sha1 = "0.10"
+sha2 = "0.10"
+hmac = "0.12"
+md-5 = "0.10"
+base64 = "0.22"
+rand = "0.9"
+scrypt = { version = "0.11", default-features = false }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+flate2 = "1"
+regex = "1"
+encoding_rs = "0.8"
+urlencoding = "2"
+rust-embed = "8"
+mime_guess = "2"
+fs2 = "0.4"
+webrtc-vad = "0.4"
+open = "5"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Threading"] }
+tray-icon = "0.21"
+tao = "0.34"
+wry = "0.55"
+winreg = "0.55"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true

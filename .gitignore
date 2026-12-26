@@ -1,0 +1,7 @@
+target/
+.env
+.env.txt
+*.exe
+*.dll
+TestEPs/
+__pycache__/

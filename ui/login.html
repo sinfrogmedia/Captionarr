@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#15100c">
+<title>Sign in · Captionarr</title>
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+<link rel="manifest" href="/static/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
+<script>try{if(localStorage.getItem("theme")==="light")document.documentElement.dataset.theme="light"}catch(e){}</script>
+<link rel="stylesheet" href="/static/app.css?v=0">
+<style>
+body{min-height:100vh;display:grid;place-items:center;padding:20px;background:#9c5540 url(/static/scene-done.svg) center/cover fixed}
+form{width:100%;max-width:380px;background:var(--panel);border-radius:10px;padding:28px 28px 24px;box-shadow:var(--lift)}
+.brand{font-size:22px;margin-bottom:18px}.brand h1{font:inherit;padding-top:.17em}
+label{display:block;margin:14px 0 6px;font-weight:600}
+form input[type=text],form input[type=password]{width:100%;height:48px;border-radius:6px;border:1.5px solid var(--line);background:var(--bg);padding:0 13px}
+label.pickl{display:flex;font-weight:400;margin:12px 0 0}
+form .b{width:100%;margin-top:18px;height:52px;font-size:18px}
+.err{min-height:22px;margin-top:12px;color:var(--red)}
+</style>
+</head>
+<body>
+<form id="f" method="post" action="/login" autocomplete="on">
+  <div class="brand di"><img src="/static/logo.svg" alt="" width="40" height="40"><h1>Captionarr</h1></div>
+  <label for="u">Username</label>
+  <input type="text" id="u" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required autofocus>
+  <label for="p">Password</label>
+  <input type="password" id="p" name="password" autocomplete="current-password" required>
+  <label class="pickl"><input type="checkbox" name="remember" value="1" checked> Keep me signed in</label>
+  <button id="b" class="b main" type="submit">Sign in</button>
+  <div class="err" id="e" role="alert"></div>
+</form>
+<script>
+const f = document.getElementById("f"), e = document.getElementById("e"), b = document.getElementById("b");
+const msg = new URLSearchParams(location.search).get("error");
+if (msg) e.textContent = msg;
+f.addEventListener("submit", async ev => {
+  ev.preventDefault(); e.textContent = ""; b.disabled = true;
+  try {
+    const r = await fetch("/login", {method: "POST", body: new URLSearchParams(new FormData(f)),
+                                     headers: {"Accept": "application/json"}});
+    const j = await r.json().catch(() => ({}));
+    if (r.ok) {
+      const next = new URLSearchParams(location.search).get("next") || "/";
+      let to = "/"; try { const u = new URL(next, location.origin); if (u.origin === location.origin) to = u.pathname + u.search + u.hash; } catch (x) {}
+      location.replace(to);
+      return;
+    }
+    e.textContent = j.detail || "Sign-in failed";
+    document.getElementById("p").select();
+  } catch { e.textContent = "Can't reach Captionarr"; }
+  b.disabled = false;
+});
+</script>
+</body>
+</html>
