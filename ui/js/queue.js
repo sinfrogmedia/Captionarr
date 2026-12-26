@@ -61,7 +61,7 @@ function drawQueue() {
   const f = [["all", "All", finished(c)], ["done", "Fine", Math.max(0, (c.done || 0) - warn)], ["warn", "To look at", warn], ["failed", "Failed", c.failed || 0], ["cancelled", "Cancelled", c.cancelled || 0]];
   // (while waiting: what is done, at the top, because the list below can be hundreds of rows long)
   const go = (n, t, a) => n ? `<button class="chip s40" data-a="${a}">${t}<span class="mu">${num(n)}</span></button>` : "";
-  put($("#qChips"), wait ? go(finished(c), "Finished", "finished") + go(c.failed, "Failed", "failed") + go(warn, "To look at", "look") + go(c.held, "Start those on hold", "release") : f.filter(x => x[2] || x[0] === "all" || x[0] === Q.filter).map(([k, t, n]) => `<button class="chip s40" data-f="${k}" aria-pressed="${Q.filter === k}">${t}<span class="mu">${num(n)}</span></button>`).join("") + (Q.filter === "failed" && c.failed ? `<button class="chip s40" data-a="retry">${c.failed > 1 ? "Try all of them again" : "Try it again"}</button>` : ""));
+  put($("#qChips"), wait ? go(finished(c), "Finished", "finished") + go(c.failed, "Failed", "failed") + go(c.held, "Start those on hold", "release") : f.filter(x => x[2] || x[0] === "all" || x[0] === Q.filter).map(([k, t, n]) => `<button class="chip s40" data-f="${k}" aria-pressed="${Q.filter === k}">${t}<span class="mu">${num(n)}</span></button>`).join("") + (Q.filter === "failed" && c.failed ? `<button class="chip s40" data-a="retry">${c.failed > 1 ? "Try all of them again" : "Try it again"}</button>` : ""));
   put(list, !Q.loaded ? "" : Q.total ? Q.rows.map(groupRow).join("") + (Q.total > Q.rows.length ? `<p class="hint" style="padding:14px 0">Showing ${num(Q.rows.length)} of ${num(Q.total)}. Scroll for more.</p>` : "") : `<div class="empty">${wait ? `Pick something in the library and press Fix subtitles.<br><br><a href="#/">Go to the library</a>` : "Nothing here."}</div>`);
   $$("[data-half]", list).forEach(x => x.indeterminate = true);
   const b = (t, a) => `<button class="b" data-a="${a}">${t}</button>`;
@@ -129,11 +129,11 @@ $("#page").addEventListener("click", async e => {
     cancel: async () => { const n = (c.queued || 0) + (c.held || 0); if (await sure(`Remove all ${num(n)} from the queue?`, c.held ? `${num(c.held)} of them ${c.held === 1 ? "is" : "are"} on hold. Nothing happens to the videos.` : "Nothing happens to the videos.", "Remove all")) { const r = await post("/api/jobs/cancel"); toast(`${num(r.cancelled)} removed`); } },
     stop: async () => { const j = S.jobs.running; if (j && await sure(`Stop ${longName(j.title)}?`, "Its files stay as they were.", "Stop")) { await post(`/api/jobs/${j.id}/cancel`); toast("Stopping…"); } },
     full: () => { document.fullscreenElement ? document.exitFullscreen() : $("#live").requestFullscreen && $("#live").requestFullscreen().catch(() => {}); },
-    finished: () => qTab("finished"), failed: () => qTab("finished", "failed"), look: () => qTab("finished", "warn"), wait: () => qTab("waiting"), all: () => { noPick(); Q.pick.all = true; }, clear: clearList,
+    finished: () => qTab("finished"), failed: () => qTab("finished", "failed"), wait: () => qTab("waiting"), all: () => { noPick(); Q.pick.all = true; }, clear: clearList,
     "p-none": noPick, "p-next": () => bulk("next"), "p-hold": () => bulk("hold"), "p-release": () => bulk("release"), "p-retry": () => bulk("retry"),
     "p-remove": async () => { const n = pickCount(); if (n < 2 || await sure(`Remove ${num(n)} from the queue?`, "Nothing happens to the videos.", "Remove")) await bulk("remove"); }, "p-drop": async () => { const n = pickCount(); if (n < 2 || await sure(`Take ${num(n)} off the list?`, "Your subtitles stay as they are.", "Remove")) await bulk("drop"); },
   };
-  if (A[d.a]) { await A[d.a](); drawQueue(); if (!["finished", "failed", "look", "wait", "full", "all", "p-none"].includes(d.a)) { pollJobs(); loadQueue(); } }
+  if (A[d.a]) { await A[d.a](); drawQueue(); if (!["finished", "failed", "wait", "full", "all", "p-none"].includes(d.a)) { pollJobs(); loadQueue(); } }
 });
 // clearing the finished list: what went well goes, what still needs you stays unless you say so
 async function clearList() {

@@ -150,14 +150,14 @@ pub fn router() -> Router {
             if !["retry", "remove"].contains(&action.as_str()) {
                 return Err(err(StatusCode::BAD_REQUEST, "bad action"));
             }
-            Ok(Json(json!({"count": blocking(move || JOBS.finished(&action, &pick, &filter)).await})))
+            Ok(Json(json!({"count": blocking(move || JOBS.again(|| JOBS.finished(&action, &pick, &filter))).await})))
         }))
-        .route("/api/queue/retry-failed", post(|| async { Json(json!({"added": blocking(|| JOBS.retry(None)).await})) }))
+        .route("/api/queue/retry-failed", post(|| async { Json(json!({"added": blocking(|| JOBS.again(|| JOBS.retry(None))).await})) }))
         .route("/api/jobs/{id}", get(job_detail))
         .route("/api/jobs/{id}/next", post(|UrlPath(id): UrlPath<String>| async move { Json(json!({"ok": blocking(move || JOBS.do_next(&id)).await})) }))
         .route("/api/jobs/{id}/cancel", post(|UrlPath(id): UrlPath<String>| async move { Json(json!({"ok": blocking(move || JOBS.cancel_job(&id)).await})) }))
         .route("/api/jobs/{id}/retry", post(|UrlPath(id): UrlPath<String>| async move {
-            Json(json!({"added": blocking(move || JOBS.retry(Some(&id))).await}))
+            Json(json!({"added": blocking(move || JOBS.again(|| JOBS.retry(Some(&id)))).await}))
         }))
         .route("/api/stats", get(stats))
         .route("/api/settings", get(|| async { Json(Value::Object(config::public())) }).post(save_settings))

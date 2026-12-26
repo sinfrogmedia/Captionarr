@@ -572,6 +572,25 @@ impl Jobs {
         Self::save(&mut g);
     }
 
+    /// Someone pressed "Try again": a few of them go to the front, or the answer would come after everything that waits.
+    pub fn again(&self, add: impl FnOnce() -> usize) -> usize {
+        let from = self.inner.lock().next_seq;
+        let n = add();
+        if n == 0 || n > FEW {
+            return n;
+        }
+        let mut g = self.inner.lock();
+        let first = g.jobs.iter().filter(|j| j["status"] == "queued").filter_map(|j| j["seq"].as_i64()).min().unwrap_or(0);
+        for j in g.jobs.iter_mut().filter(|j| j["status"] == "queued") {
+            let seq = j["seq"].as_i64().unwrap_or(0);
+            if seq >= from {
+                j["seq"] = json!(first - n as i64 + (seq - from)); // in the order they were
+            }
+        }
+        Self::save(&mut g);
+        n
+    }
+
     /// Move a waiting job to the front.
     pub fn do_next(&self, id: &str) -> bool {
         let mut g = self.inner.lock();
@@ -1449,6 +1468,9 @@ fn later(job: &Job, o: &providers::Outcome) {
         job.note("_back", json!(t));
     }
 }
+
+/// This many or fewer tried again by hand go to the front of the queue.
+const FEW: usize = 10;
 
 /// How often a job that found nothing is tried again by itself.
 const AGAIN: i64 = 3;
