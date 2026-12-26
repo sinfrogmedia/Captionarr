@@ -96,6 +96,9 @@ fn classify(status: &str, msg: &str, warn: bool, verdict: Option<State>) -> (Sta
     if status == "cancelled" {
         return (State::Neutral, "Cancelled");
     }
+    if status == "failed" && has("tries again by itself") {
+        return (State::Neutral, "No subtitle yet");
+    }
     if status == "failed" {
         let label = if has("no subtitle found") { "No subtitle found" }
             else if has("took away") { "Wrong subtitle taken away" }
@@ -245,7 +248,7 @@ pub fn tally<'a>(jobs: impl Iterator<Item = &'a Value>) -> Vec<Value> {
     const ORDER: &[(&str, State)] = &[
         ("read from the disc", State::Good), ("downloaded and synced", State::Good), ("synced", State::Good), ("exported", State::Good),
         ("languages changed", State::Good), ("converted", State::Good), ("already fine", State::Good), ("done", State::Good), ("downloaded, not synced", State::Neutral), ("already had a subtitle", State::Neutral),
-        ("left as they were", State::Neutral), ("undone", State::Neutral), ("cancelled", State::Neutral), ("need a look", State::Look),
+        ("left as they were", State::Neutral), ("undone", State::Neutral), ("cancelled", State::Neutral), ("will be tried again", State::Neutral), ("need a look", State::Look),
         ("without any subtitle found", State::Failed), ("failed", State::Failed),
     ];
     let mut n = vec![0u32; ORDER.len()];
@@ -255,6 +258,7 @@ pub fn tally<'a>(jobs: impl Iterator<Item = &'a Value>) -> Vec<Value> {
             (State::Look, _) => "need a look",
             (State::Failed, "No subtitle found") => "without any subtitle found",
             (State::Failed, _) => "failed",
+            (_, "No subtitle yet") => "will be tried again",
             (_, "Cancelled") => "cancelled",
             (_, "Undone") => "undone",
             (_, "Already in sync") => "already fine",
@@ -365,6 +369,7 @@ mod tests {
         let r = o("failed", "Movie (1999).en.sup stays — Tried 3 subtitles — none fit this video (not all sources could be asked: OpenSubtitles: daily download limit reached, asking again after 18:59). Tries again by itself at 19:04", false);
         eprintln!("{}", r.why);
         assert!(r.why.ends_with("Tries again by itself at 19:04"), "{}", r.why);
+        assert_eq!((r.state, r.label.as_str()), (State::Neutral, "No subtitle yet"));
         let r = o("failed", "No subtitle found on any source", false);
         assert_eq!((r.label.as_str(), r.why.as_str()), ("No subtitle found", "None of your sources had one"));
         let r = o("done", "Already has a subtitle (Movie (1999).en.srt) — delete it first to get a new one", false);

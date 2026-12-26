@@ -209,11 +209,17 @@ fn needs_look(j: &Value) -> bool {
 }
 
 /// The finished list's filters.
+/// Found nothing while a site was over its limit: not a failure yet, it gets another turn by itself.
+pub fn tries_again(j: &Value) -> bool {
+    j["status"] == "failed" && j["again_at"].is_i64()
+}
+
 fn in_filter(j: &Value, filter: &str) -> bool {
     match filter {
         "done" => j["status"] == "done" && !needs_look(j),
         "warn" => needs_look(j),
-        "failed" => j["status"] == "failed",
+        "failed" => j["status"] == "failed" && !tries_again(j),
+        "later" => tries_again(j),
         "cancelled" => j["status"] == "cancelled",
         _ => true,
     }
@@ -265,7 +271,7 @@ impl Pick {
 fn brief(j: &Value) -> Value {
     json!({"id": j["id"], "item_id": j["item_id"], "series_id": j["series_id"], "series": j["series"], "title": j["title"], "held": j["held"],
            "mode": j["mode"], "status": j["status"], "stage": j["stage"], "progress": j["progress"], "message": j["message"],
-           "warn": j["warn"], "seconds": j["seconds"], "created": j["created"], "finished": j["finished"]})
+           "warn": j["warn"], "seconds": j["seconds"], "created": j["created"], "finished": j["finished"], "again_at": j["again_at"]})
 }
 
 fn full(j: &Value) -> Value {
@@ -743,7 +749,7 @@ impl Jobs {
                 .iter()
                 .filter(|j| match id {
                     Some(id) => j["id"] == id && !active(j),
-                    None => j["status"] == "failed",
+                    None => j["status"] == "failed" && !tries_again(j),
                 })
                 .filter_map(|j| Some((j["item_id"].as_str()?.to_string(), (j["mode"].as_str()?.to_string(), j["opts"].clone()))))
                 .collect()
@@ -764,7 +770,7 @@ impl Jobs {
             let mut g = self.inner.lock();
             let retried: std::collections::HashSet<String> =
                 g.jobs.iter().filter(|j| j["status"] == "queued").filter_map(|j| j["item_id"].as_str().map(String::from)).collect();
-            g.jobs.retain(|j| !((if id.is_some() { id == j["id"].as_str() && !active(j) } else { j["status"] == "failed" }) && j["item_id"].as_str().map(|i| retried.contains(i)).unwrap_or(false)));
+            g.jobs.retain(|j| !((if id.is_some() { id == j["id"].as_str() && !active(j) } else { j["status"] == "failed" && !tries_again(j) }) && j["item_id"].as_str().map(|i| retried.contains(i)).unwrap_or(false)));
             Self::save(&mut g);
         }
         n
@@ -853,7 +859,7 @@ impl Jobs {
     fn count(jobs: &[Value]) -> Value {
         let mut counts: std::collections::BTreeMap<&str, u64> = Default::default();
         for j in jobs {
-            *counts.entry(if j["status"] == "queued" && j["held"] == true { "held" } else { j["status"].as_str().unwrap_or("?") }).or_default() += 1;
+            *counts.entry(if j["status"] == "queued" && j["held"] == true { "held" } else if tries_again(j) { "later" } else { j["status"].as_str().unwrap_or("?") }).or_default() += 1;
         }
         json!(counts)
     }

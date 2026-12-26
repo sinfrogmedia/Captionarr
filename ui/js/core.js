@@ -430,7 +430,7 @@ async function installUpdate(b, u) {
 }
 
 let jobsT, pollNo = 0, reloadT = 0, lastLoad = 0, doneCount = null;
-const finished = c => (c.done || 0) + (c.failed || 0) + (c.cancelled || 0);
+const finished = c => (c.done || 0) + (c.failed || 0) + (c.later || 0) + (c.cancelled || 0);
 async function pollJobs() {
   clearTimeout(jobsT);
   const no = ++pollNo; let busy = false;

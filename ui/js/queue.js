@@ -6,7 +6,7 @@ noPick();
 const seasonKey = k => { const i = k.lastIndexOf("|"); return {group: k.slice(0, i), season: +k.slice(i + 1)}; };
 function pickCount() {
   const p = Q.pick, c = S.jobs ? S.jobs.counts : {}, warn = S.jobs ? S.jobs.warn || 0 : 0;
-  if (p.all) return Q.tab === "waiting" ? (c.queued || 0) + (c.held || 0) : ({done: (c.done || 0) - warn, warn, failed: c.failed || 0, cancelled: c.cancelled || 0})[Q.filter] ?? finished(c);
+  if (p.all) return Q.tab === "waiting" ? (c.queued || 0) + (c.held || 0) : ({done: (c.done || 0) - warn, warn, failed: c.failed || 0, later: c.later || 0, cancelled: c.cancelled || 0})[Q.filter] ?? finished(c);
   let n = p.ids.size;
   for (const g of Q.rows) if (p.groups.has(g.group)) n += g.count; else for (const s of g.seasons || []) if (p.seasons.has(g.group + "|" + s.season)) n += s.count;
   return n;
@@ -32,7 +32,7 @@ async function bulk(action, only) {
 }
 const box = (attr, on, off, what) => `<label class="tick"><input type="checkbox" class="qb" ${attr} ${on ? "checked" : ""} ${off ? "disabled" : ""} aria-label="Pick ${esc(what)}"></label>`;
 const modes = g => g.modes.map(([m, n]) => g.modes.length > 1 ? `${num(n)} ${(MODE[m] || m).toLowerCase()}` : (MODE[m] || m).toLowerCase()).join(", ");
-const states = x => [x.warn && `<span>${num(x.warn)} to look at</span>`, x.failed && `<span class="bad">${num(x.failed)} failed</span>`].filter(Boolean).join(", ");
+const states = x => [x.warn && `<span>${num(x.warn)} to look at</span>`, x.failed && `<span class="bad">${num(x.failed)} failed</span>`, x.later && `<span>${num(x.later)} will try again</span>`].filter(Boolean).join(", ");
 function jobRow(j, covered, inShow) {
   const wait = j.status === "queued", open = Q.open.has(j.id), o = j.outcome, m = EP.exec(j.title), t = inShow && m ? `${+m[3]}. ${m[4]}` : m ? shortName(j.title) : j.title;
   const line = wait ? `${MODE[j.mode] || j.mode}${j.held ? ", on hold" : ""}` : `<span class="${o.state === "failed" ? "bad" : o.state === "good" ? "good" : ""}">${esc(o.label)}</span>${o.why && o.why !== o.label ? `. ${esc(o.why)}` : ""}`;
@@ -58,10 +58,10 @@ function drawQueue() {
   const sub = wait ? left ? r.paused ? `${plural(left, "video")}, paused` : `${plural(left, "video")}${r.eta_seconds ? `, done at about ${atTime(r.eta_seconds)}` : ""}` : c.held ? "" : "Nothing is waiting." : `${plural(finished(c), "video")} so far`;
   put($("#qTop"), `<div class="qh"><h1 class="di">${wait ? "Up next" : "Finished"}</h1>${wait ? left ? `<button class="b ${r.paused ? "main" : "fill"}" data-a="${r.paused ? "resume" : "pause"}">${ic(r.paused ? "play" : "pause", 18, 2.5)}${r.paused ? "Resume" : "Pause"}</button>` : "" : `<button class="b" data-a="wait">${ic("left", 18, 2.4)}Up next</button>`}</div><p class="mu" style="margin:0 0 14px">${sub}</p>
     ${r.hold && r.hold.drive && left ? `<div class="note">Drive ${esc(r.hold.drive)} isn't there right now, so its videos wait. It goes on by itself when the drive is back.</div>` : ""}${r.hold && r.hold.watching && left ? `<div class="note">${r.hold.bypass ? "Carrying on" : "Waiting"} while someone is watching: ${esc(r.hold.watching.join(", "))}.<div class="row"><button class="b sm" data-a="${r.hold.bypass ? "holdon" : "bypass"}">${r.hold.bypass ? "Wait after all" : "Carry on anyway"}</button></div></div>` : ""}`);
-  const f = [["all", "All", finished(c)], ["done", "Fine", Math.max(0, (c.done || 0) - warn)], ["warn", "To look at", warn], ["failed", "Failed", c.failed || 0], ["cancelled", "Cancelled", c.cancelled || 0]];
+  const f = [["all", "All", finished(c)], ["done", "Fine", Math.max(0, (c.done || 0) - warn)], ["warn", "To look at", warn], ["failed", "Failed", c.failed || 0], ["later", "Will try again", c.later || 0], ["cancelled", "Cancelled", c.cancelled || 0]];
   // (while waiting: what is done, at the top, because the list below can be hundreds of rows long)
   const go = (n, t, a) => n ? `<button class="chip s40" data-a="${a}">${t}<span class="mu">${num(n)}</span></button>` : "";
-  put($("#qChips"), wait ? go(finished(c), "Finished", "finished") + go(c.failed, "Failed", "failed") + go(c.held, "Start those on hold", "release") : f.filter(x => x[2] || x[0] === "all" || x[0] === Q.filter).map(([k, t, n]) => `<button class="chip s40" data-f="${k}" aria-pressed="${Q.filter === k}">${t}<span class="mu">${num(n)}</span></button>`).join("") + (Q.filter === "failed" && c.failed ? `<button class="chip s40" data-a="retry">${c.failed > 1 ? "Try all of them again" : "Try it again"}</button>` : ""));
+  put($("#qChips"), wait ? go(finished(c), "Finished", "finished") + go(c.failed, "Failed", "failed") + go(c.later, "Will try again", "later") + go(c.held, "Start those on hold", "release") : f.filter(x => x[2] || x[0] === "all" || x[0] === Q.filter).map(([k, t, n]) => `<button class="chip s40" data-f="${k}" aria-pressed="${Q.filter === k}">${t}<span class="mu">${num(n)}</span></button>`).join("") + (Q.filter === "failed" && c.failed ? `<button class="chip s40" data-a="retry">${c.failed > 1 ? "Try all of them again" : "Try it again"}</button>` : ""));
   put(list, !Q.loaded ? "" : Q.total ? Q.rows.map(groupRow).join("") + (Q.total > Q.rows.length ? `<p class="hint" style="padding:14px 0">Showing ${num(Q.rows.length)} of ${num(Q.total)}. Scroll for more.</p>` : "") : `<div class="empty">${wait ? `Pick something in the library and press Fix subtitles.<br><br><a href="#/">Go to the library</a>` : "Nothing here."}</div>`);
   $$("[data-half]", list).forEach(x => x.indeterminate = true);
   const b = (t, a) => `<button class="b" data-a="${a}">${t}</button>`;
@@ -132,11 +132,11 @@ $("#page").addEventListener("click", async e => {
     cancel: async () => { const n = (c.queued || 0) + (c.held || 0); if (await sure(`Remove all ${num(n)} from the queue?`, c.held ? `${num(c.held)} of them ${c.held === 1 ? "is" : "are"} on hold. Nothing happens to the videos.` : "Nothing happens to the videos.", "Remove all")) { const r = await post("/api/jobs/cancel"); toast(`${num(r.cancelled)} removed`); } },
     stop: async () => { const j = S.jobs.running; if (j && await sure(`Stop ${longName(j.title)}?`, "Its files stay as they were.", "Stop")) { await post(`/api/jobs/${j.id}/cancel`); toast("Stopping…"); } },
     full: () => { document.fullscreenElement ? document.exitFullscreen() : $("#live").requestFullscreen && $("#live").requestFullscreen().catch(() => {}); },
-    finished: () => qTab("finished"), failed: () => qTab("finished", "failed"), wait: () => qTab("waiting"), all: () => { noPick(); Q.pick.all = true; }, clear: clearList,
+    finished: () => qTab("finished"), failed: () => qTab("finished", "failed"), later: () => qTab("finished", "later"), wait: () => qTab("waiting"), all: () => { noPick(); Q.pick.all = true; }, clear: clearList,
     "p-none": noPick, "p-next": () => bulk("next"), "p-hold": () => bulk("hold"), "p-release": () => bulk("release"), "p-retry": () => bulk("retry"),
     "p-remove": async () => { const n = pickCount(); if (n < 2 || await sure(`Remove ${num(n)} from the queue?`, "Nothing happens to the videos.", "Remove")) await bulk("remove"); }, "p-drop": async () => { const n = pickCount(); if (n < 2 || await sure(`Take ${num(n)} off the list?`, "Your subtitles stay as they are.", "Remove")) await bulk("drop"); },
   };
-  if (A[d.a]) { await A[d.a](); drawQueue(); if (!["finished", "failed", "wait", "full", "all", "p-none"].includes(d.a)) { pollJobs(); loadQueue(); } }
+  if (A[d.a]) { await A[d.a](); drawQueue(); if (!["finished", "failed", "later", "wait", "full", "all", "p-none"].includes(d.a)) { pollJobs(); loadQueue(); } }
 });
 // clearing the finished list: what went well goes, what still needs you stays unless you say so
 async function clearList() {

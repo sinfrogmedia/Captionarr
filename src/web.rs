@@ -1049,8 +1049,8 @@ fn slim_page(page: &mut Value, open: &HashSet<&str>) {
         }
         // how many of a show's finished jobs failed or need a look, so it needn't be opened to find out
         let count = |jobs: &Value, want: &str| jobs.as_array().into_iter().flatten()
-            .filter(|j| if want == "warn" { j["status"] == "done" && outcome::state_of_job(j) == outcome::State::Look } else { j["status"] == want }).count();
-        for k in ["warn", "failed"] {
+            .filter(|j| if want == "warn" { j["status"] == "done" && outcome::state_of_job(j) == outcome::State::Look } else if want == "later" { crate::jobs::tries_again(j) } else { j["status"] == want && !crate::jobs::tries_again(j) }).count();
+        for k in ["warn", "failed", "later"] {
             row[k] = json!(count(&row["jobs"], k));
         }
         if row["jobs"][0]["status"] != "queued" {
@@ -1059,7 +1059,7 @@ fn slim_page(page: &mut Value, open: &HashSet<&str>) {
         row["jobs"] = json!([]);
         let g = row["group"].as_str().unwrap_or("").to_string();
         for se in row["seasons"].as_array_mut().into_iter().flatten() {
-            for k in ["warn", "failed"] {
+            for k in ["warn", "failed", "later"] {
                 se[k] = json!(count(&se["jobs"], k));
             }
             if open.contains(format!("{g}|{}", se["season"]).as_str()) {
