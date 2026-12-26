@@ -43,6 +43,9 @@ impl Outcome {
 /// The words and times come from the video's own (picture) subtitle: the most trustworthy result there is.
 const FROM_DISC: &str = "Read from the disc's own subtitle";
 
+/// The video's own text subtitle, saved next to it.
+const FROM_INSIDE: &str = "Taken from inside the video";
+
 const EXT: &str = r"\.(?:srt|ass|ssa|vtt|sup)";
 static RESULT_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(&format!(r"^(?:Synced|Downloaded \+ synced): [^;]*?{EXT}(?: from (.+?))? \((.*)\)(.*)$")).unwrap());
@@ -61,6 +64,7 @@ fn why(label: &str, msg: &str) -> String {
         "No subtitle found" if msg.ends_with("on any source") => return "None of your sources had one".into(),
         "Downloaded, not synced" if msg.ends_with("(not synced)") => return "Press Sync only to check its timing".into(),
         "Skipped — already has a subtitle" => return "Delete the current one first to get a new one".into(),
+        FROM_INSIDE => return msg.rsplit_once(" (").map(|x| upper_first(x.1.trim_end_matches(')'))).unwrap_or_default(),
         FROM_DISC if msg.starts_with("Read the picture subtitle") => return msg.split_once(" — ").map(|x| upper_first(x.1)).unwrap_or_default(),
         "Undone" => return "The subtitle is as it was before the last change".into(),
         _ => {}
@@ -132,6 +136,9 @@ fn classify(status: &str, msg: &str, warn: bool, verdict: Option<State>) -> (Sta
     }
     if low.starts_with("undone") {
         return (State::Neutral, "Undone");
+    }
+    if low.starts_with("saved the subtitle that is inside") {
+        return (State::Good, FROM_INSIDE);
     }
     if low.starts_with("read the picture subtitle") || has("from the disc's own") {
         return (if warn { State::Look } else { State::Good }, FROM_DISC);
@@ -221,6 +228,7 @@ fn of_record(y: &Value, full: bool) -> Outcome {
             let o = of("done", info, false, verdict_of(y), full);
             Outcome { state: if o.state == State::Look { State::Look } else { State::Good }, label: FROM_DISC.into(), why: o.why }
         }
+        "builtin" => Outcome { state: State::Good, label: FROM_INSIDE.into(), why: String::new() },
         "converted" => Outcome { state: State::Neutral, label: "Converted, timing not checked".into(), why: String::new() },
         "marked" => Outcome { state: State::Good, label: "Marked as fine".into(), why: String::new() },
         "checked" => {
@@ -246,7 +254,7 @@ fn of_record(y: &Value, full: bool) -> Outcome {
 /// Finished jobs summed up for a person: "115 read from the disc, 51 already fine, 4 need a look".
 pub fn tally<'a>(jobs: impl Iterator<Item = &'a Value>) -> Vec<Value> {
     const ORDER: &[(&str, State)] = &[
-        ("read from the disc", State::Good), ("downloaded and synced", State::Good), ("synced", State::Good), ("exported", State::Good),
+        ("read from the disc", State::Good), ("taken from inside the video", State::Good), ("downloaded and synced", State::Good), ("synced", State::Good), ("exported", State::Good),
         ("languages changed", State::Good), ("converted", State::Good), ("already fine", State::Good), ("done", State::Good), ("downloaded, not synced", State::Neutral), ("already had a subtitle", State::Neutral),
         ("left as they were", State::Neutral), ("undone", State::Neutral), ("cancelled", State::Neutral), ("will be tried again", State::Neutral), ("need a look", State::Look),
         ("without any subtitle found", State::Failed), ("failed", State::Failed),
@@ -266,6 +274,7 @@ pub fn tally<'a>(jobs: impl Iterator<Item = &'a Value>) -> Vec<Value> {
             (_, "Left as is" | "Left unchanged" | "Nothing to do" | "No other one found, kept yours") => "left as they were",
             (_, "Converted to .srt") => "converted",
             (_, FROM_DISC) => "read from the disc",
+            (_, FROM_INSIDE) => "taken from inside the video",
             (_, "Downloaded and synced") => "downloaded and synced",
             (_, "Downloaded, not synced") => "downloaded, not synced",
             (_, "Exported" | "Built-in subtitles taken out" | "Removed built-in subtitles") => "exported",

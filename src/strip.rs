@@ -789,6 +789,54 @@ fn in_language(text: &str, language: &str) -> bool {
     if lang_key(language) == "en" { crate::providers::names::looks_english(text) } else { !crate::providers::names::surely_english(text) }
 }
 
+/// A whole text subtitle in the user's language that is inside the video.
+pub struct Inside {
+    pub text: String,
+    /// it has sound notes ("[door creaks]")
+    pub notes: bool,
+    pub lines: usize,
+    pub track: i64,
+}
+
+/// Does it go on to (nearly) the end of the video, and has it enough lines to be all of the dialogue?
+fn is_whole(lines: usize, last_ms: i64, seconds: f64) -> bool {
+    !pictures::is_thin(lines, seconds / 60.0) && (seconds <= 0.0 || last_ms as f64 / 1000.0 > seconds * 0.6)
+}
+
+/// The best text subtitle inside the video, if there is a whole one in the user's language: nothing that can be
+/// downloaded fits it better.
+pub fn inside(job: &Job, video: &str, language: &str, notes_too: bool) -> Option<Inside> {
+    let info = ffprobe(video).ok()?;
+    let seconds = av_duration(&info);
+    let subs = subtitle_streams(&info);
+    let mine = |s: &SubStream| s.lang != "und" && lang_matches(&s.lang, language);
+    let could = |s: &&SubStream| s.kind == "text" && !s.commentary && !crate::probe::named_a_part(&s.title);
+    let tagged = subs.iter().filter(could).any(mine);
+    let mut found: Vec<Inside> = vec![];
+    let work = crate::paths::file("work").join(&job.id);
+    std::fs::create_dir_all(&work).ok()?;
+    for s in subs.iter().filter(could).filter(|s| mine(s) || (s.lang == "und" && !tagged)).take(6) {
+        let ext = if s.codec == "ass" || s.codec == "ssa" { "ass" } else { "srt" };
+        let tmp = work.join(format!("inside-{}.{ext}", s.index));
+        let ok = tools::status(tools::command(tools::ffmpeg())
+            .args(["-nostdin", "-v", "error", "-y", "-i", video, "-map", &format!("0:{}", s.index), "-c:s", ext]).arg(&tmp))
+            .map(|st| st.success()).unwrap_or(false);
+        if job.cancelled() {
+            return None;
+        }
+        let text = std::fs::read(&tmp).map(|b| crate::providers::to_utf8(&b)).unwrap_or_default();
+        let (lines, notes) = sdh_profile(&tmp);
+        let last = crate::subs::read_file(&tmp).map(|f| f.spans().iter().map(|x| x.1).max().unwrap_or(0)).unwrap_or(0);
+        if ok && is_whole(lines, last, seconds) && (s.lang != "und" || in_language(&text, language)) {
+            found.push(Inside { text, notes: s.sdh || notes >= 0.08, lines, track: s.index });
+        }
+    }
+    let _ = std::fs::remove_dir_all(&work);
+    let longest = found.iter().map(|f| f.lines).max()? as f64;
+    found.retain(|f| f.lines as f64 >= longest * 0.6 && (notes_too || !f.notes));
+    found.into_iter().min_by_key(|f| (f.notes, std::cmp::Reverse(f.lines)))
+}
+
 /// Before subtitles are taken out with their language: if that would leave the video without any in the user's
 /// language, the best of them is saved next to it. Ok(Some(name)): saved. Err: it couldn't be, so nothing may go.
 fn keep_last_one(job: &Job, it: &Item, video: &str, language: &str, subs: &[SubStream], out: &[i64], minutes: f64) -> Result<Option<String>, String> {
@@ -938,6 +986,13 @@ mod tests {
         let en = "You know what this is? It is not what they said to you, and we have to be right here for the show.\n".repeat(20);
         let sv = "Det här är inte vad de sade till dig, och vi måste vara här när det börjar klockan åtta ikväll.\n".repeat(20);
         assert!(in_language(&en, "en") && !in_language(&sv, "en") && in_language(&sv, "sv") && !in_language(&en, "sv"));
+    }
+
+    #[test]
+    fn a_whole_subtitle_and_not_a_few_signs() {
+        assert!(is_whole(420, 1_290_000, 1320.0));
+        assert!(!is_whole(12, 1_290_000, 1320.0), "signs only");
+        assert!(!is_whole(420, 600_000, 1320.0), "stops halfway");
     }
 
     #[test]

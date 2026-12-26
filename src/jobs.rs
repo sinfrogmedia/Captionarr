@@ -1223,6 +1223,8 @@ struct Save {
     kept: Option<Kept>,
     /// words of a picture subtitle that couldn't be read with certainty
     unclear: String,
+    /// it has sound notes: saved as the one for the hearing-impaired
+    sdh: bool,
 }
 
 /// Put a subtitle next to the video, as <video>.<language>.srt. It appears there in one go, complete. Returns its name.
@@ -1241,7 +1243,7 @@ fn save_text(job: &Job, it: &Item, video: &str, language: &str, text: &str, s: S
             Err(e) => job.say(format!("Kept as .ass: {e}")),
         }
     }
-    let target = vp.with_extension(format!("{language}.{ext}"));
+    let target = vp.with_extension(format!("{language}{}.{ext}", if s.sdh { ".sdh" } else { "" }));
     let name = file_name(&target);
     let mut old: Vec<PathBuf> = library::subtitle_files(video, language, None).into_iter().filter(|p| !is_sdh_file(p)).collect();
     if (!old.is_empty() || target.exists()) && !s.replace {
@@ -1292,7 +1294,7 @@ fn save_text(job: &Job, it: &Item, video: &str, language: &str, text: &str, s: S
             sub_key: crate::history::file_key(&target), ..e
         });
     }
-    if s.source != "picture" {
+    if !matches!(s.source, "picture" | "builtin") {
         STATS.downloaded(s.source);
     }
     Ok(name)
@@ -1329,7 +1331,48 @@ pub fn refresh_jellyfin(it: &Item) {
     ]);
 }
 
+/// The text subtitle inside the video, saved next to it. None: there is no whole one in the user's language, or it
+/// doesn't go with the sound. `notes`: one with sound notes will do.
+fn from_inside(job: &Job, it: &Item, video: &str, language: &str, notes: bool) -> Option<(bool, String)> {
+    let s = strip::inside(job, video, language, notes)?;
+    job.set(Some("Checking"), Some(30.0), Some(format!("There is a whole subtitle inside the video (track {}, {} lines) — checking it against the sound…", s.track, s.lines)));
+    let clear = sync::clarity(job, video, &parse_text(&s.text).spans());
+    if job.cancelled() || clear.map(|c| c < 3.0).unwrap_or(false) {
+        job.say("It doesn't stand out in the sound (it may be for something else), so it isn't used");
+        return None;
+    }
+    let good = clear.map(|c| c >= sync::CLEAR).unwrap_or(false);
+    let info = format!("exactly as it is inside the video{}", if good { ", and it clearly goes with the voices" } else { "" });
+    let record = Entry { how: "builtin".into(), info: info.clone(), ..Default::default() };
+    let kept = Kept { text: s.text.clone(), provider: "builtin", info, good: true, score: 100.0, record: Some(record), original: String::new() };
+    match save_text(job, it, video, language, &s.text, Save { source: "builtin", kept: Some(kept), sdh: s.notes, ..Default::default() }) {
+        Ok(name) => {
+            job.warn(false);
+            refresh_jellyfin(it);
+            Some((true, format!("Saved the subtitle that is inside the video: {name} ({})", if good { "it clearly goes with the voices" } else { "as it is there" })))
+        }
+        Err(e) => {
+            job.say(format!("Couldn't save the one inside the video: {e}"));
+            None
+        }
+    }
+}
+
 fn run(job: &Job, item_id: &str) -> (bool, String) {
+    let r = find_and_fix(job, item_id);
+    if r.0 || job.cancelled() || !matches!(job.mode.as_str(), "auto" | "find" | "deep") {
+        return r;
+    }
+    // nothing better was found: the one inside the video then, sound notes and all
+    let language = config::language();
+    let it = LIBRARY.get(item_id);
+    match it.as_ref().and_then(|i| Some((i, i.path.clone()?))) {
+        Some((it, video)) if Path::new(&video).exists() && library::subtitle_files(&video, &language, None).is_empty() => from_inside(job, it, &video, &language, true).unwrap_or(r),
+        _ => r,
+    }
+}
+
+fn find_and_fix(job: &Job, item_id: &str) -> (bool, String) {
     let Some(it) = LIBRARY.get(item_id) else { return (false, "Item is no longer in the library".into()) };
     if it.jf_path.is_empty() {
         return (false, "Jellyfin has no video file for this item".into());
@@ -1366,7 +1409,16 @@ fn run(job: &Job, item_id: &str) -> (bool, String) {
     if mode == "convert" {
         return tosrt::run(job, &it, &video, &existing);
     }
-    // a full picture track inside the video is the best source there is: before anything else, text from that
+    // a whole text subtitle inside the video: right words, right times, and nothing to download
+    if existing.is_empty() && matches!(mode, "auto" | "find" | "deep") {
+        if let Some(r) = from_inside(job, &it, &video, &language, !config::flag("skip_hearing_impaired")) {
+            return r;
+        }
+        if job.cancelled() {
+            return (false, "Cancelled".into());
+        }
+    }
+    // a full picture track inside the video is the next best source: before anything else, text from that
     if matches!(mode, "auto" | "find") || (mode == "deep" && existing.is_empty()) {
         if let Some(t) = pictures::full_track(&video, &language) {
             if let Some(r) = pictures::first(job, &it, &video, &language, &t, &existing) {

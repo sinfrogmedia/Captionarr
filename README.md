@@ -10,6 +10,8 @@ with its own window, and the same page on your phone.
 * **Looks after new episodes** if you switch that on: each new one gets a subtitle and a timing check by itself, and is tried again
   over a week when no subtitle is out yet.
 * **Joins subtitles** for files that hold two or more episodes.
+* **Uses what is already there**: a whole subtitle inside the video is taken first, so fewer downloads are needed.
+* **Notices mixed-up episodes**: when a video carries another episode's name, it gets the subtitle that goes with what is said in it, and you are told which episode it really is.
 * **Fixes the timing.** Against a subtitle inside the video, or against the voices. *Deep sync* writes down what is said and
   times every line by it, on your graphics card if it can.
 * **Reads Blu-ray subtitles.** Those are pictures, which many TVs can't show. Captionarr turns them into text and asks you about
