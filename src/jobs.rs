@@ -285,6 +285,12 @@ impl Jobs {
             std::thread::sleep((t.elapsed() * 10).clamp(Duration::from_secs(1), Duration::from_secs(15)));
         });
         std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(60));
+            if LIBRARY.loaded() {
+                self.try_again();
+            }
+        });
+        std::thread::spawn(move || loop {
             if let Some(id) = self.next_runnable() {
                 self.work(&id);
                 // a short breather between jobs
@@ -744,6 +750,25 @@ impl Jobs {
         n
     }
 
+    /// Jobs that found nothing while a site was over its limit: start them again when their time has come.
+    fn try_again(&self) {
+        let now = chrono::Utc::now().timestamp();
+        let due: Vec<(String, String, i64)> = self.inner.lock().jobs.iter()
+            .filter(|j| j["status"] == "failed" && j["again_at"].as_i64().map(|t| t <= now).unwrap_or(false))
+            .map(|j| (j["id"].as_str().unwrap_or("").into(), j["item_id"].as_str().unwrap_or("").into(), j["again"].as_i64().unwrap_or(0))).collect();
+        for (id, item, tried) in due {
+            if self.retry(Some(&id)) > 0 {
+                if let Some(j) = self.inner.lock().jobs.iter_mut().find(|j| j["item_id"] == item.as_str() && j["status"] == "queued") {
+                    j["again"] = json!(tried + 1);
+                }
+                tracing::info!("trying again: {item}");
+            } else {
+                // no longer there, or something else is being done with it: it has had its turn
+                self.with_job(&id, |j| j["again_at"] = Value::Null);
+            }
+        }
+    }
+
     /// Items that are waiting or running (one look for many items; is_busy is for a single one).
     pub fn busy_items(&self) -> std::collections::HashSet<String> {
         self.inner.lock().jobs.iter().filter(|j| active(j)).filter_map(|j| j["item_id"].as_str().map(String::from)).collect()
@@ -965,6 +990,13 @@ impl Jobs {
             let mut g = self.inner.lock();
             g.running = None;
             let warn = if let Some(j) = g.jobs.iter_mut().find(|j| j["id"] == id) {
+                let again = if cancelled { None } else { again_at(ok, j["_back"].as_i64(), j["again"].as_i64().unwrap_or(0)) };
+                if let Some(t) = again {
+                    j["again_at"] = json!(t);
+                    let at = chrono::DateTime::from_timestamp(t, 0).unwrap_or_default().with_timezone(&chrono::Local);
+                    let day = if at.date_naive() == chrono::Local::now().date_naive() { "" } else { "tomorrow " };
+                    msg += &format!(". Tries again by itself {day}at {}", at.format("%H:%M"));
+                }
                 if let Some(o) = j.as_object_mut() {
                     o.retain(|k, _| !k.starts_with('_'));
                 }
@@ -1327,6 +1359,7 @@ fn run(job: &Job, item_id: &str) -> (bool, String) {
             got = Some((f.text, f.provider));
             false
         });
+        later(job, &o);
         let Some((text, prov)) = got else { return (false, none_found(&o)) };
         return match save_text(job, &it, &video, &language, &text, Save { source: prov, ..Default::default() }) {
             Ok(name) => {
@@ -1410,6 +1443,21 @@ fn reject(video: &str, keys: &[String]) {
 }
 
 /// "No subtitle found…", with what stood in the way.
+/// A site was over its daily limit: if this job finds nothing, it's worth another try once the limit is over.
+fn later(job: &Job, o: &providers::Outcome) {
+    if let Some(t) = o.back {
+        job.note("_back", json!(t));
+    }
+}
+
+/// How often a job that found nothing is tried again by itself.
+const AGAIN: i64 = 3;
+
+/// When to try again: a few minutes after the limit is over (more than one site may have run into it).
+fn again_at(ok: bool, back: Option<i64>, tried: i64) -> Option<i64> {
+    back.filter(|_| !ok && tried < AGAIN).map(|t| t + 300)
+}
+
 fn none_found(o: &providers::Outcome) -> String {
     let mut m = "No subtitle found on any source".to_string();
     if o.skipped > 0 {
@@ -1597,6 +1645,7 @@ fn download_best(job: &Job, it: &Item, video: &str, language: &str, deep: bool, 
     if job.cancelled() {
         return Err("cancelled".into());
     }
+    later(job, &o);
     match best {
         Some(k) if pics.is_none() || k.good => Ok(k),
         _ if failed.is_some() => Err(failed.unwrap_or_default()),
@@ -1784,6 +1833,14 @@ fn download_and_sync(job: &Job, it: &Item, video: &str, language: &str, deep: bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tries_again_when_the_limit_is_over_but_not_for_ever() {
+        assert_eq!(again_at(false, Some(1000), 0), Some(1300));
+        assert_eq!(again_at(true, Some(1000), 0), None);
+        assert_eq!(again_at(false, None, 0), None);
+        assert_eq!(again_at(false, Some(1000), AGAIN), None);
+    }
 
     #[test]
     fn verdicts() {

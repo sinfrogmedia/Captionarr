@@ -218,6 +218,14 @@ fn compare(old: &Value, new: &Value, old_size: u64, new_size: u64, fmt: &str, wa
 }
 
 /// Messages of ffmpeg that mean the original couldn't be read in full (it carries on and leaves a hole).
+/// What to tell about a video that can't be read all the way: where it is damaged, and what helps.
+fn damaged(err: &str, size: u64, seconds: f64) -> String {
+    static POS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\bpos(?:ition)? (\d+)").unwrap());
+    let at = POS.captures(err).and_then(|c| c[1].parse::<f64>().ok()).filter(|p| size > 0 && *p < size as f64).map(|p| p / size as f64 * seconds / 60.0).filter(|m| *m > 0.0);
+    let place = at.map(|m| format!(", around minute {}", m.ceil() as i64)).unwrap_or_default();
+    format!("The video file itself is damaged{place} — original left unchanged, because a new copy would miss a piece. Downloading the video again fixes that")
+}
+
 fn read_errors(err: &str) -> Option<&str> {
     err.lines().find(|l| {
         let l = l.to_lowercase();
@@ -576,7 +584,7 @@ fn rewrite_inner(job: &Job, it: &Item, video: &str, info: &Value, fmt: &str, sta
     if let (true, Some(e)) = (ok, read_errors(&errors)) {
         cleanup(&tmp);
         job.say(format!("ffmpeg says: {}", e.trim().chars().take(200).collect::<String>()));
-        return Err("The video has a damaged spot, so a new copy would miss a piece — original left unchanged".into());
+        return Err(damaged(&errors, size, duration));
     }
     if !ok || !tmp.exists() {
         cleanup(&tmp);
@@ -822,6 +830,14 @@ fn stand_in(job: &Job, it: &Item, video: &str, language: &str, p: &SubStream, sa
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn says_where_a_video_is_damaged() {
+        let e = "[in#0/matroska,webm @ 0000022160d10700] 0x00 at pos 1219144678 (0x48aaabe6) invalid as first byte of an EBML number";
+        assert!(read_errors(e).is_some());
+        assert!(damaged(e, 3703941189, 3600.0).contains("damaged, around minute 20 —"), "{}", damaged(e, 3703941189, 3600.0));
+        assert!(damaged("read error", 3703941189, 3600.0).starts_with("The video file itself is damaged —"));
+    }
 
     #[test]
     fn a_late_subtitle_is_not_a_shorter_film() {

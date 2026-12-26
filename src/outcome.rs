@@ -102,6 +102,7 @@ fn classify(status: &str, msg: &str, warn: bool, verdict: Option<State>) -> (Sta
             else if has("undo") { "Not undone" }
             else if has("doesn't match this video") || has("none fit this video") { "Doesn't match this video" }
             else if has("scrambled") { "Subtitle file is scrambled" }
+            else if has("file itself is damaged") { "The video is damaged" }
             else if has("free space") { "Not enough free space" }
             else if has("is in use") { "File is in use" }
             else { "Failed" };
@@ -356,6 +357,12 @@ mod tests {
         let r = o("failed", "50 States of Fright - S01E012 - Destino (Florida) (1) WEBRip-720p.en.srt: doesn't match this video — only 26% of its lines are said in it (wrong episode or version?); left unchanged", true);
         assert_eq!((r.state, r.label.as_str()), (State::Failed, "Doesn't match this video"));
         assert!(r.why.starts_with("Only 26% of its lines"), "{}", r.why);
+        let r = o("failed", "The video file itself is damaged, around minute 17 — original left unchanged, because a new copy would miss a piece. Downloading the video again fixes that", false);
+        assert_eq!((r.state, r.label.as_str()), (State::Failed, "The video is damaged"));
+        eprintln!("{}", r.why);
+        let r = o("failed", "Movie (1999).en.sup stays — Tried 3 subtitles — none fit this video (not all sources could be asked: OpenSubtitles: daily download limit reached, asking again after 18:59). Tries again by itself at 19:04", false);
+        eprintln!("{}", r.why);
+        assert!(r.why.ends_with("Tries again by itself at 19:04"), "{}", r.why);
         let r = o("failed", "No subtitle found on any source", false);
         assert_eq!((r.label.as_str(), r.why.as_str()), ("No subtitle found", "None of your sources had one"));
         let r = o("done", "Already has a subtitle (Movie (1999).en.srt) — delete it first to get a new one", false);

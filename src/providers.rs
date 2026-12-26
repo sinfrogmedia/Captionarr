@@ -1010,6 +1010,14 @@ fn resting(name: &str) -> Option<String> {
     RESTING.lock().get(name).filter(|r| Instant::now() < r.0).map(|r| r.1.clone())
 }
 
+/// When a source that is over its limit (not one that is just down) can be asked again, as unix time.
+fn back_at(name: &str) -> Option<i64> {
+    let g = RESTING.lock();
+    let (until, why) = g.get(name)?;
+    let left = until.checked_duration_since(Instant::now())?;
+    (why.contains("limit") || why.contains("too many")).then(|| chrono::Utc::now().timestamp() + left.as_secs() as i64)
+}
+
 /// Leave a source alone for as long as it asked, if this error says so.
 fn rest_if_unavailable(name: &'static str, e: &anyhow::Error) -> bool {
     let Some(u) = e.downcast_ref::<Unavailable>() else { return false };
@@ -1065,6 +1073,18 @@ pub struct Outcome {
     pub unavailable: Vec<String>,
     /// results left out because they were already found wrong for this video
     pub skipped: usize,
+    /// when the first source that is over its limit can be asked again (unix time)
+    pub back: Option<i64>,
+}
+
+impl Outcome {
+    /// Which sources couldn't be asked. Every way out of the search says so, also when all tries were used up.
+    fn with_resting(mut self) -> Outcome {
+        let names = enabled_names();
+        self.unavailable = names.iter().filter_map(|n| resting(n).map(|w| format!("{n}: {w}"))).collect();
+        self.back = names.iter().filter_map(|n| back_at(n)).min();
+        self
+    }
 }
 
 /// Downloads per video at most (failed ones included), so one video can't use up a day's allowance.
@@ -1264,7 +1284,7 @@ pub fn for_each_subtitle(q: &Query, language: &str, video: &str, say: &dyn Fn(St
                     say(format!("{} {}: {name}", if from_cache { "From a season pack already downloaded from" } else { "Downloaded from" }, c.provider));
                     out.used += 1;
                     if !use_sub(Found { text, provider: c.provider, key }) || out.used >= limit {
-                        return out;
+                        return out.with_resting();
                     }
                 }
                 Err(_) if from_cache => packs_without += 1,
@@ -1278,8 +1298,7 @@ pub fn for_each_subtitle(q: &Query, language: &str, video: &str, say: &dyn Fn(St
             say(format!("{packs_without} season pack(s) downloaded earlier don't have this episode"));
         }
     }
-    out.unavailable = PROVIDERS.iter().filter(|p| p.enabled()).filter_map(|p| resting(p.name()).map(|w| format!("{}: {w}", p.name()))).collect();
-    out
+    out.with_resting()
 }
 
 #[cfg(test)]
