@@ -1,4 +1,4 @@
-//! Subtitle sources: OpenSubtitles.com, SubDL, Wyzie, Podnapisi, Gestdown (Addic7ed, TV), YIFY (movies).
+//! Subtitle sources: SubSource, SubDL, Wyzie, Podnapisi, Gestdown (Addic7ed, TV), YIFY (movies), OpenSubtitles.com.
 use anyhow::{anyhow, bail, Result};
 use parking_lot::Mutex;
 use regex::Regex;
@@ -58,9 +58,15 @@ pub struct Candidate {
     /// name of the subtitle file itself, when the site tells
     pub file: String,
     pub hi: bool,
+    /// what the site itself says for it (its popularity, one episode rather than a whole season): only looked at between
+    /// two that fit the video equally well
     pub score: i64,
+    /// how well it fits this very video (a site that recognised the file itself starts it; the rest comes after the search)
+    pub fit: i64,
     /// the season a season pack is for
     pub pack: Option<i64>,
+    /// its source has more for this search, at an extra cost (see `Provider::more`)
+    more: bool,
     /// what the site was asked for (filled in after the search)
     wanted: Wanted,
 }
@@ -70,6 +76,8 @@ pub struct Candidate {
 pub struct Unavailable {
     pub why: String,
     pub wait: Duration,
+    /// only downloads are used up: searching still works
+    pub downloads: bool,
 }
 impl std::fmt::Display for Unavailable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -79,7 +87,11 @@ impl std::fmt::Display for Unavailable {
 impl std::error::Error for Unavailable {}
 
 fn unavailable(why: &str, wait: Duration) -> anyhow::Error {
-    anyhow::Error::new(Unavailable { why: why.into(), wait })
+    anyhow::Error::new(Unavailable { why: why.into(), wait, downloads: false })
+}
+
+fn no_more_downloads(why: &str, wait: Duration) -> anyhow::Error {
+    anyhow::Error::new(Unavailable { why: why.into(), wait, downloads: true })
 }
 
 const HOUR: Duration = Duration::from_secs(3600);
@@ -113,49 +125,83 @@ fn network_error(e: reqwest::Error) -> anyhow::Error {
     })
 }
 
-/// "Retry-After": seconds, or a date.
+/// How long the site wants to be left alone: "Retry-After" or "X-RateLimit-Reset", in seconds or as a date.
 fn retry_after(r: &reqwest::blocking::Response) -> Option<Duration> {
-    let v = r.headers().get("retry-after")?.to_str().ok()?.trim().to_string();
-    parse_retry_after(&v, chrono::Utc::now().timestamp())
+    let now = chrono::Utc::now().timestamp();
+    ["retry-after", "x-ratelimit-reset"].iter().find_map(|h| parse_retry_after(r.headers().get(*h)?.to_str().ok()?, now))
 }
 
 fn parse_retry_after(v: &str, now: i64) -> Option<Duration> {
-    let secs = match v.parse::<i64>() {
-        Ok(s) => s,
-        Err(_) => chrono::DateTime::parse_from_rfc2822(v).ok()?.timestamp() - now,
+    seconds_until(v, now).map(|s| Duration::from_secs(s.clamp(1, 24 * 3600) as u64))
+}
+
+/// A moment as sites write it, in seconds from now: "120", a unix time (seconds or milliseconds), or a date.
+fn seconds_until(v: &str, now: i64) -> Option<i64> {
+    match v.trim().parse::<f64>() {
+        Ok(n) if n >= 1e12 => Some((n / 1000.0) as i64 - now),
+        Ok(n) if n >= 1e9 => Some(n as i64 - now),
+        Ok(n) => Some(n.ceil() as i64),
+        Err(_) => chrono::DateTime::parse_from_rfc3339(v.trim()).or_else(|_| chrono::DateTime::parse_from_rfc2822(v.trim())).ok().map(|t| t.timestamp() - now),
+    }
+}
+
+/// Most sites start counting again at midnight, world time.
+fn until_midnight(now: i64) -> Duration {
+    Duration::from_secs((86_400 - now.rem_euclid(86_400)) as u64)
+}
+
+/// What a "too many requests" answer says: which limit it was, and how long to stay away.
+fn over_limit(header: Option<Duration>, body: &Value, now: i64) -> Unavailable {
+    let err = &body["error"];
+    let said = [&err["code"], err, &body["code"], &body["message"], &err["message"]].iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(" ").to_lowercase();
+    let told = ["retryAfter", "retry_after", "resetAt", "reset_at"].iter().flat_map(|k| [&body[*k], &err[*k]]).find_map(|v| match v {
+        Value::String(t) => seconds_until(t, now),
+        Value::Number(n) => seconds_until(&n.to_string(), now),
+        _ => None,
+    }).map(|s| Duration::from_secs(s.clamp(1, 24 * 3600) as u64));
+    let downloads = said.contains("download");
+    let wait = header.or(told);
+    let daily = said.contains("daily") || said.contains("quota") || downloads || wait.map(|w| w > 2 * HOUR).unwrap_or(false);
+    let why = match (daily, downloads) {
+        (true, true) => "daily download limit reached",
+        (true, false) => "daily limit reached",
+        _ => "too many requests",
     };
-    Some(Duration::from_secs(secs.clamp(1, 24 * 3600) as u64))
+    let wait = wait.unwrap_or_else(|| if daily { until_midnight(now) } else { Duration::from_secs(15 * 60) });
+    Unavailable { why: why.into(), wait: wait.max(Duration::from_secs(60)), downloads }
 }
 
 /// Send a request. "Too many requests" with a short wait is waited out once; a longer one becomes `Unavailable`.
 /// A site that is briefly down (502–504) is asked once more. Other answers are returned as they are.
 fn send(req: reqwest::blocking::RequestBuilder) -> Result<reqwest::blocking::Response> {
-    send_with(req, true)
+    send_with(req, Duration::from_secs(10))
 }
 
 /// Answers of any kind that came back from the internet, to tell a dead site from a dead connection.
 static ANSWERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// `patient`: ask once more when the site is briefly down.
-fn send_with(req: reqwest::blocking::RequestBuilder, patient: bool) -> Result<reqwest::blocking::Response> {
+/// `longest`: how long a "too many requests" may ask to wait and still be waited out here.
+fn send_with(req: reqwest::blocking::RequestBuilder, longest: Duration) -> Result<reqwest::blocking::Response> {
     let again = req.try_clone();
     let r = req.send().map_err(network_error)?;
     ANSWERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let status = r.status().as_u16();
     let wait = match status {
         429 => retry_after(&r).unwrap_or(Duration::from_secs(2)),
-        502..=504 if patient => Duration::from_secs(2),
+        502..=504 => Duration::from_secs(2),
         _ => return Ok(r),
     };
     let r = match again {
-        Some(req) if wait <= Duration::from_secs(10) => {
+        Some(req) if wait <= longest => {
             std::thread::sleep(wait);
             req.send().map_err(network_error)?
         }
         _ => r,
     };
     if r.status().as_u16() == 429 {
-        return Err(unavailable("too many requests", retry_after(&r).unwrap_or(Duration::from_secs(15 * 60)).max(Duration::from_secs(60))));
+        let header = retry_after(&r);
+        let body = r.json().unwrap_or(Value::Null);
+        return Err(anyhow::Error::new(over_limit(header, &body, chrono::Utc::now().timestamp())));
     }
     Ok(r)
 }
@@ -189,7 +235,44 @@ fn get_bytes(u: &str, headers: &[(&str, String)]) -> Result<(Vec<u8>, String)> {
     for (k, v) in headers {
         req = req.header(*k, v);
     }
-    let r = check(send(req)?)?;
+    read_bytes(check(send(req)?)?)
+}
+
+/// The host of an address.
+fn host_of(u: &str) -> &str {
+    u.split("://").nth(1).and_then(|r| r.split(['/', '?', '#', ':']).next()).unwrap_or("")
+}
+
+/// Download with an API key in a header. Redirects are followed here, one at a time: the key only ever goes to the
+/// site itself (`site` and its subdomains), never along to another one.
+fn get_with_key(u: &str, header: &str, key: &str, site: &str, longest: Duration) -> Result<Vec<u8>> {
+    static NO_REDIRECT: LazyLock<reqwest::blocking::Client> = LazyLock::new(|| {
+        reqwest::blocking::Client::builder()
+            .connect_timeout(Duration::from_secs(12))
+            .timeout(Duration::from_secs(45))
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(UA)
+            .build()
+            .expect("http")
+    });
+    let mut at = u.to_string();
+    for _ in 0..6 {
+        let mut req = NO_REDIRECT.get(url(&at));
+        let host = host_of(&at);
+        if at.starts_with("https://") && (host == site || host.ends_with(&format!(".{site}"))) {
+            req = req.header(header, key);
+        }
+        let r = send_with(req, longest)?;
+        if !r.status().is_redirection() {
+            return Ok(read_bytes(check(r)?)?.0);
+        }
+        let to = r.headers().get("location").and_then(|v| v.to_str().ok()).unwrap_or("");
+        at = reqwest::Url::parse(&at).and_then(|b| b.join(to)).map(|x| x.to_string()).map_err(|_| anyhow!("the site gave no download link"))?;
+    }
+    bail!("the site kept redirecting")
+}
+
+fn read_bytes(r: reqwest::blocking::Response) -> Result<(Vec<u8>, String)> {
     let ct = r.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let mut b = vec![];
     r.take(MAX_BYTES + 1).read_to_end(&mut b).map_err(|_| anyhow!("the download broke off"))?;
@@ -205,10 +288,25 @@ fn tokens(s: &str) -> HashSet<String> {
 }
 
 /// How well a subtitle's release name matches the video's file name (up to 60; lower when it's for another cut).
-pub fn release_score(release: &str, video_file: &str) -> i64 {
-    let v = tokens(&crate::library::stem_of(video_file));
-    let r = tokens(release);
-    if v.is_empty() || r.is_empty() {
+#[cfg(test)]
+fn release_score(release: &str, video_file: &str) -> i64 {
+    fit_score(release, video_file, &HashSet::new())
+}
+
+/// The words every subtitle for this video has in its name or could have: they say nothing about which one fits.
+fn known_words(q: &Query) -> HashSet<String> {
+    let mut w: HashSet<String> = [&q.title, &q.series_title].iter().flat_map(|t| tokens(t)).collect();
+    if q.kind == "episode" {
+        w.extend([format!("s{:02}e{:02}", q.season, q.episode), format!("{}x{:02}", q.season, q.episode), format!("s{:02}", q.season), format!("e{:02}", q.episode)]);
+    }
+    w.insert(q.year.to_string());
+    w
+}
+
+fn fit_score(release: &str, video_file: &str, known: &HashSet<String>) -> i64 {
+    let v: HashSet<String> = tokens(&crate::library::stem_of(video_file)).difference(known).cloned().collect();
+    let r: HashSet<String> = tokens(release).difference(known).cloned().collect();
+    if r.is_empty() {
         return 0;
     }
     let groups: &[&[&str]] = &[
@@ -397,7 +495,15 @@ pub trait Provider: Sync {
     fn name(&self) -> &'static str;
     fn enabled(&self) -> bool;
     fn search(&self, q: &Query, language: &str, video: &str) -> Result<Vec<Candidate>>;
+    /// What it has besides, that costs extra to ask for: only when nothing any source came up with fits the video.
+    fn more(&self, _q: &Query, _language: &str) -> Result<Vec<Candidate>> {
+        Ok(vec![])
+    }
     fn download(&self, c: &Candidate, q: &Query) -> Result<Vec<u8>>;
+    /// How scarce its downloads are: of two that fit equally well, the one that costs less is taken.
+    fn scarce(&self) -> u8 {
+        0
+    }
 }
 
 // OpenSubtitles.com
@@ -465,11 +571,13 @@ impl OpenSubtitles {
                 continue;
             }
             let Some(fid) = files[0]["file_id"].as_i64() else { continue };
-            let score = 15 + if a["moviehash_match"] == true { 60 } else { 0 } + if a["from_trusted"] == true { 3 } else { 0 }
+            let score = 15 + if a["from_trusted"] == true { 3 } else { 0 }
                 + (a["download_count"].as_i64().unwrap_or(0) / 2000).min(10);
             out.push(Candidate {
                 provider: self.name(), reference: fid.to_string(), release: a["release"].as_str().unwrap_or("").into(),
-                file: files[0]["file_name"].as_str().unwrap_or("").into(), hi: a["hearing_impaired"] == true, score, ..Default::default()
+                file: files[0]["file_name"].as_str().unwrap_or("").into(), hi: a["hearing_impaired"] == true, score,
+                // made for this very file
+                fit: if a["moviehash_match"] == true { 60 } else { 0 }, ..Default::default()
             });
         }
         out
@@ -630,6 +738,9 @@ impl Provider for OpenSubtitles {
     fn name(&self) -> &'static str {
         "OpenSubtitles"
     }
+    fn scarce(&self) -> u8 {
+        2 // 20 downloads a day
+    }
     fn enabled(&self) -> bool {
         config::flag("use_opensubtitles") && !config::get("opensubtitles_api_key").is_empty()
     }
@@ -671,7 +782,7 @@ impl Provider for OpenSubtitles {
         let reset = js["reset_time_utc"].as_str().or(js["reset_time"].as_str()).map(String::from);
         if status == 406 || remaining.map(|r| r < 0).unwrap_or(false) {
             STATS.quota(self.name(), Some(0), reset, true);
-            return Err(unavailable("daily download limit reached", quota_wait(js["reset_time_utc"].as_str(), chrono::Utc::now().timestamp())));
+            return Err(no_more_downloads("daily download limit reached", quota_wait(js["reset_time_utc"].as_str(), chrono::Utc::now().timestamp())));
         }
         if remaining.is_some() {
             STATS.quota(self.name(), remaining, reset, false);
@@ -686,6 +797,9 @@ struct SubDL;
 impl Provider for SubDL {
     fn name(&self) -> &'static str {
         "SubDL"
+    }
+    fn scarce(&self) -> u8 {
+        1 // 50 downloads a day
     }
     fn enabled(&self) -> bool {
         config::flag("use_subdl") && !config::get("subdl_api_key").is_empty()
@@ -727,7 +841,9 @@ impl Provider for SubDL {
                     continue;
                 }
             }
-            let Some(url) = s["url"].as_str() else { continue };
+            // (the address may come with the API key in it: that part is left off, it would end up in the list of
+            // subtitles that didn't fit)
+            let Some(url) = s["url"].as_str().and_then(|u| u.split('?').next()) else { continue };
             out.push(Candidate {
                 provider: self.name(), reference: url.into(),
                 release: s["release_name"].as_str().or(s["name"].as_str()).unwrap_or("").into(),
@@ -738,7 +854,201 @@ impl Provider for SubDL {
         Ok(out)
     }
     fn download(&self, c: &Candidate, _q: &Query) -> Result<Vec<u8>> {
-        Ok(get_bytes(&format!("https://dl.subdl.com{}", c.reference), &[])?.0)
+        // (without the key, older subtitles are refused)
+        get_with_key(&format!("https://dl.subdl.com{}", c.reference), "x-api-key", &config::get("subdl_api_key"), "subdl.com", Duration::from_secs(10))
+    }
+}
+
+// SubSource (free key from the account page on subsource.net)
+struct SubSource;
+const SS_BASE: &str = "https://api.subsource.net/api/v1";
+/// It allows 60 requests a minute: that wait is always worth it.
+const SS_WAIT: Duration = Duration::from_secs(61);
+static SS_TITLES: LazyLock<Mutex<HashMap<String, (Instant, Option<i64>)>>> = LazyLock::new(Default::default);
+static SS_SEASONS: LazyLock<Mutex<HashMap<String, (Instant, Arc<Value>)>>> = LazyLock::new(Default::default);
+impl SubSource {
+    fn get(&self, path: &str, p: &[(&str, String)]) -> Result<Value> {
+        let r = send_with(HTTP
+            .get(url(&format!("{SS_BASE}/{path}")))
+            .query(p)
+            .header("X-API-Key", config::get("subsource_api_key"))
+            .header("Accept", "application/json"), SS_WAIT)?;
+        if r.status().as_u16() == 404 {
+            return Ok(json!({"data": []}));
+        }
+        let v = json_of(check(r)?)?;
+        if v["success"] == false {
+            bail!("the site couldn't answer the search");
+        }
+        Ok(v)
+    }
+
+    /// Its own number for a film, or for one season of a show (each season is listed on its own there).
+    fn title_id(&self, q: &Query) -> Result<Option<i64>> {
+        let episode = q.kind == "episode";
+        let (imdb, title) = if episode { (&q.series_imdb, &q.series_title) } else { (&q.imdb, &q.title) };
+        let key = format!("{imdb}/{title}/{}/{}", q.season, q.year);
+        if let Some((at, id)) = SS_TITLES.lock().get(&key) {
+            if at.elapsed() < if id.is_some() { 24 * HOUR } else { HOUR } {
+                return Ok(*id);
+            }
+        }
+        let season = episode.then(|| ("season", q.season.to_string()));
+        let mut id = None;
+        if !imdb.is_empty() {
+            let mut p = vec![("searchType", "imdb".to_string()), ("imdb", imdb.clone())];
+            p.extend(season.clone());
+            id = pick_title(&self.get("movies/search", &p)?, q, true);
+        }
+        if id.is_none() && !title.is_empty() {
+            let mut p = vec![("searchType", "text".to_string()), ("q", title.to_lowercase())];
+            p.extend(season);
+            id = pick_title(&self.get("movies/search", &p)?, q, false);
+        }
+        SS_TITLES.lock().insert(key, (Instant::now(), id));
+        Ok(id)
+    }
+
+    /// Everything it has for a season, asked once in six hours: one season pack does for all its episodes.
+    fn whole_season(&self, id: i64, lang: &str) -> Result<Arc<Value>> {
+        let key = format!("{id}/{lang}");
+        if let Some((at, v)) = SS_SEASONS.lock().get(&key) {
+            if at.elapsed() < 6 * HOUR {
+                return Ok(v.clone());
+            }
+        }
+        let v = Arc::new(self.get("subtitles", &[("movieId", id.to_string()), ("language", lang.into()), ("limit", "100".into())])?);
+        SS_SEASONS.lock().insert(key, (Instant::now(), v.clone()));
+        Ok(v)
+    }
+
+    /// `whole`: a list of the whole season, so what doesn't name an episode has to call itself that season.
+    fn candidates(&self, v: &Value, q: &Query, lang: &str, video_file: &str, whole: bool) -> Vec<Candidate> {
+        let known = known_words(q);
+        let mut out = vec![];
+        for d in v["data"].as_array().into_iter().flatten() {
+            let id = match &d["subtitleId"] {
+                Value::Number(n) => n.to_string(),
+                Value::String(s) if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric()) => s.clone(),
+                _ => continue,
+            };
+            let note = d["commentary"].as_str().unwrap_or("").to_lowercase();
+            let made = d["productionType"].as_str().unwrap_or("");
+            if d["foreignParts"] == true || says_foreign_parts(&note) || says_machine(&note) || says_machine(made) {
+                continue;
+            }
+            if d["language"].as_str().map(|l| !l.eq_ignore_ascii_case(lang)).unwrap_or(false) {
+                continue;
+            }
+            let mut names: Vec<&str> = match &d["releaseInfo"] {
+                Value::Array(a) => a.iter().filter_map(|x| x.as_str()).collect(),
+                Value::String(s) => vec![s],
+                _ => vec![],
+            };
+            names.retain(|n| !n.trim().is_empty());
+            // one subtitle often names several releases: the one most like this video counts
+            let mut pack = None;
+            if q.kind == "episode" {
+                let mine = Wanted { places: vec![(q.season, q.episode)], abs: None, long: false };
+                let single = |n: &str| { let p = names::parse(n); !p.eps.is_empty() || p.number.is_some() };
+                if names.iter().any(|n| single(n)) {
+                    names.retain(|n| single(n) && !names::other_episode(n, &mine));
+                } else {
+                    names.retain(|n| !names::other_episode(n, &mine) && (!whole || names::parse(n).season == Some(q.season)));
+                    pack = Some(q.season);
+                }
+                if names.is_empty() {
+                    continue; // for another episode or season, or it doesn't say
+                }
+            }
+            names.sort_by_key(|n| std::cmp::Reverse(fit_score(n, video_file, &known)));
+            let release = names.first().map(|n| n.to_string()).unwrap_or_default();
+            let hi = d["hearingImpaired"] == true || says_sound_notes(&note);
+            out.push(Candidate { provider: self.name(), reference: id, release, hi, score: if pack.is_some() { 5 } else { 10 }, pack, ..Default::default() });
+        }
+        out
+    }
+}
+
+/// The right one among the titles SubSource found. `by_id`: found by its IMDb number, so the name needn't be the same.
+fn pick_title(v: &Value, q: &Query, by_id: bool) -> Option<i64> {
+    let number = |v: &Value| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok()));
+    let episode = q.kind == "episode";
+    let title = if episode { &q.series_title } else { &q.title };
+    // "Titus - First Season"
+    let same = |t: &Value| t.as_str().map(|t| same_title(t, title) || (episode && t.rsplit_once(" - ").map(|(a, _)| same_title(a, title)).unwrap_or(false))).unwrap_or(false);
+    let mut hits: Vec<(bool, i64)> = v["data"].as_array().into_iter().flatten().filter_map(|t| {
+        let id = number(&t["movieId"])?;
+        let film = t["type"].as_str().map(|k| k.eq_ignore_ascii_case("movie"));
+        let season = number(&t["season"]).or_else(|| t["title"].as_str().and_then(season_in_words));
+        if film == Some(episode) || (episode && season.map(|s| s != q.season).unwrap_or(false)) {
+            return None;
+        }
+        let named = same(&t["title"]) || same(&t["alternateTitle"]);
+        let year = number(&t["releaseYear"]).filter(|y| *y > 0 && q.year > 0);
+        // (the year of a season is its own; the library may have the year of the show or of the episode)
+        let year_ok = year.map(|y| if episode { by_id || (y - q.year).abs() <= 1 } else { (y - q.year).abs() <= 1 });
+        (year_ok != Some(false) && (by_id || (named && (year_ok == Some(true) || q.year == 0)))).then_some((named, id))
+    }).collect();
+    hits.sort_by_key(|h| !h.0);
+    hits.first().map(|h| h.1)
+}
+
+/// "Titus - Second Season": 2.
+fn season_in_words(title: &str) -> Option<i64> {
+    const NTH: &[&str] = &["first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth", "eleventh", "twelfth", "thirteenth",
+                           "fourteenth", "fifteenth", "sixteenth", "seventeenth", "eighteenth", "nineteenth", "twentieth"];
+    let t = title.to_lowercase();
+    let nth = t.rsplit_once(" - ")?.1.strip_suffix(" season")?.trim();
+    NTH.iter().position(|n| *n == nth).map(|i| i as i64 + 1)
+}
+
+/// What uploaders write about a subtitle: made by a computer, not by a person.
+fn says_machine(note: &str) -> bool {
+    let n = format!(" {} ", note.to_lowercase().replace(['-', '_', '.', ','], " "));
+    ["machine translat", "auto translat", "ai translat", "translated by ai", "translated with ai", "google translat", "translated by google", "translated with google",
+     " deepl ", "chatgpt", "ai generated", "whisper"].iter().any(|t| n.contains(t)) || n.trim() == "machine" || n.trim() == "ai"
+}
+
+/// Only the lines in another language.
+fn says_foreign_parts(note: &str) -> bool {
+    let n = note.to_lowercase();
+    ["foreign parts only", "only foreign", "foreign only", "forced sub", "forced only", "only forced"].iter().any(|t| n.contains(t)) || n.trim() == "forced"
+}
+
+/// "SDH" in the uploader's own words, unless they say it's taken out.
+fn says_sound_notes(note: &str) -> bool {
+    let n = note.to_lowercase();
+    let w: Vec<&str> = n.split(|c: char| !c.is_alphanumeric()).filter(|t| !t.is_empty()).collect();
+    let out = |t: &&str| t.starts_with("remov") || t.starts_with("strip") || ["non", "no", "not", "without"].contains(t);
+    w.iter().enumerate().any(|(i, t)| (["sdh", "hi", "cc"].contains(t) || (*t == "hearing" && w.get(i + 1).map(|x| x.starts_with("impaired")).unwrap_or(false)))
+        && !w[i.saturating_sub(2)..(i + 3).min(w.len())].iter().any(out)) && !n.contains("nonhi") && !n.contains("nonsdh")
+}
+
+impl Provider for SubSource {
+    fn name(&self) -> &'static str {
+        "SubSource"
+    }
+    fn enabled(&self) -> bool {
+        config::flag("use_subsource") && !config::get("subsource_api_key").is_empty()
+    }
+    fn search(&self, q: &Query, language: &str, video: &str) -> Result<Vec<Candidate>> {
+        let Some(id) = self.title_id(q)? else { return Ok(vec![]) };
+        let lang = config::site_language("SubSource", language);
+        let video_file = std::path::Path::new(video).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+        let mut p = vec![("movieId", id.to_string()), ("language", lang.clone()), ("limit", "100".into())];
+        if q.kind != "episode" {
+            return Ok(self.candidates(&self.get("subtitles", &p)?, q, &lang, &video_file, false));
+        }
+        p.extend([("seasonNumber", q.season.to_string()), ("episodeNumber", q.episode.to_string())]);
+        let found = self.candidates(&self.get("subtitles", &p)?, q, &lang, &video_file, false);
+        if !found.is_empty() {
+            return Ok(found);
+        }
+        Ok(self.candidates(self.whole_season(id, &lang)?.as_ref(), q, &lang, &video_file, true))
+    }
+    fn download(&self, c: &Candidate, _q: &Query) -> Result<Vec<u8>> {
+        get_with_key(&format!("{SS_BASE}/subtitles/{}/download", c.reference), "X-API-Key", &config::get("subsource_api_key"), "subsource.net", SS_WAIT)
     }
 }
 
@@ -868,6 +1178,10 @@ impl Provider for Gestdown {
         let Some(sid) = self.show_id(q)? else { return Ok(vec![]) };
         let l = if lang3(language) == "und" { language.to_string() } else { lang3(language).to_string() };
         let Some(v) = get_json_or_none(&format!("{GD_BASE}/subtitles/get/{sid}/{}/{}/{l}", q.season, q.episode))? else { return Ok(vec![]) };
+        // it lists the episode under the same title: as good as that title in a file's name
+        let theirs = v["episode"]["title"].as_str().unwrap_or("");
+        let titled = names::real_title(&q.title) && names::titles_match(&q.title, theirs);
+        let in_name = |s: &Value| s["version"].as_str().map(|n| plain(n).contains(&plain(&q.title))).unwrap_or(false);
         Ok(v["matchingSubtitles"]
             .as_array()
             .into_iter()
@@ -875,14 +1189,15 @@ impl Provider for Gestdown {
             .filter(|s| s["downloadUri"].is_string() && s["completed"] != false)
             .map(|s| Candidate {
                 provider: self.name(), reference: s["downloadUri"].as_str().unwrap().into(),
-                release: s["version"].as_str().unwrap_or("").into(), hi: s["hearingImpaired"] == true, score: 8, ..Default::default()
+                release: s["version"].as_str().unwrap_or("").into(), hi: s["hearingImpaired"] == true, score: 8,
+                fit: if titled && !in_name(s) { 20 } else { 0 }, ..Default::default()
             })
             .collect())
     }
     fn download(&self, c: &Candidate, _q: &Query) -> Result<Vec<u8>> {
         let (b, ct) = get_bytes(&format!("{GD_BASE}{}", c.reference), &[])?;
         if ct.starts_with("text/html") {
-            return Err(unavailable("download limit reached", HOUR));
+            return Err(no_more_downloads("download limit reached", HOUR));
         }
         Ok(b)
     }
@@ -890,34 +1205,43 @@ impl Provider for Gestdown {
 
 // Wyzie Subs (free key from sub.wyzie.io/redeem)
 struct Wyzie;
-impl Provider for Wyzie {
-    fn name(&self) -> &'static str {
-        "Wyzie"
-    }
-    fn enabled(&self) -> bool {
-        config::flag("use_wyzie") && !config::get("wyzie_api_key").is_empty()
-    }
-    fn search(&self, q: &Query, language: &str, _video: &str) -> Result<Vec<Candidate>> {
+impl Wyzie {
+    /// Search one of its sources. Also says whether it went on to its other sources by itself.
+    fn ask(&self, source: &str, q: &Query, language: &str) -> Result<(Vec<Candidate>, bool)> {
         let imdb = if q.kind == "episode" { &q.series_imdb } else { &q.imdb };
         if imdb.is_empty() {
-            return Ok(vec![]);
+            return Ok((vec![], true));
         }
         let mut p: Vec<(&str, String)> = vec![
             ("id", imdb.clone()), ("language", language.into()), ("format", "srt,ass".into()),
-            ("source", "charlie,xray".into()), ("key", config::get("wyzie_api_key")),
+            ("source", source.into()), ("machine", "exclude".into()), ("key", config::get("wyzie_api_key")),
         ];
         if q.kind == "episode" {
             p.extend([("season", q.season.to_string()), ("episode", q.episode.to_string())]);
         }
         let r = send(HTTP.get(url("https://sub.wyzie.io/search")).query(&p).header("Accept", "application/json"))?;
+        // what is left of today's searches and downloads, for the Stats page
+        if let Some(left) = r.headers().get("x-wyzie-balance").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<i64>().ok()) {
+            let now = chrono::Utc::now();
+            let back = now + chrono::Duration::from_std(until_midnight(now.timestamp())).unwrap_or_default();
+            STATS.quota(self.name(), Some(left.max(0)), Some(back.to_rfc3339()), left <= 0);
+        }
+        let widened = r.headers().get("x-sources-widened").and_then(|v| v.to_str().ok()).map(|v| v.contains("xray")).unwrap_or(false);
         if matches!(r.status().as_u16(), 400 | 404 | 503) {
-            return Ok(vec![]); // its way of saying "nothing found"
+            return Ok((vec![], widened)); // its way of saying "nothing found"
+        }
+        if r.status().as_u16() == 403 {
+            let t = r.text().unwrap_or_default().to_lowercase();
+            if t.contains("on hold") {
+                return Err(unavailable("too many requests, the site has paused this key", HOUR));
+            }
+            bail!("the site refused the request — check its API key in Settings (HTTP 403)");
         }
         let v = json_of(check(r)?)?;
         let rows = if v.is_array() { v } else if v["data"].is_array() { v["data"].clone() } else { v["results"].clone() };
         let mut out = vec![];
         for d in rows.as_array().into_iter().flatten() {
-            if d["ai"] == true || !d["url"].is_string() {
+            if d["ai"] == true || d["machine"] == true || !d["url"].is_string() {
                 continue;
             }
             let l = d["language"].as_str().unwrap_or("").to_lowercase();
@@ -935,7 +1259,27 @@ impl Provider for Wyzie {
                 hi: d["isHearingImpaired"] == true || d["hi"] == true, score: 7, ..Default::default()
             });
         }
-        Ok(out)
+        Ok((out, widened))
+    }
+}
+impl Provider for Wyzie {
+    fn name(&self) -> &'static str {
+        "Wyzie"
+    }
+    fn enabled(&self) -> bool {
+        config::flag("use_wyzie") && !config::get("wyzie_api_key").is_empty()
+    }
+    /// Every search costs one request for each of its own sources that is asked, so the second is only asked when the
+    /// first has nothing (or, later on, nothing that fits: see `more`).
+    fn search(&self, q: &Query, language: &str, _video: &str) -> Result<Vec<Candidate>> {
+        let (first, widened) = self.ask("charlie", q, language)?;
+        if !first.is_empty() || widened {
+            return Ok(first.into_iter().map(|c| Candidate { more: !widened, ..c }).collect());
+        }
+        Ok(self.ask("xray", q, language)?.0)
+    }
+    fn more(&self, q: &Query, language: &str) -> Result<Vec<Candidate>> {
+        Ok(self.ask("xray", q, language)?.0)
     }
     fn download(&self, c: &Candidate, _q: &Query) -> Result<Vec<u8>> {
         let mut u = c.reference.clone();
@@ -1004,16 +1348,28 @@ impl Provider for Yify {
 
 /// Sources that won't serve us for a while ("too many requests", daily limit used up): until when, and why. They are
 /// left alone until then instead of being asked on every video.
-static RESTING: LazyLock<Mutex<HashMap<&'static str, (Instant, String)>>> = LazyLock::new(Default::default);
+static RESTING: LazyLock<Mutex<HashMap<&'static str, Rest>>> = LazyLock::new(Default::default);
+/// The same for sources that only have no downloads left. They are still searched: that tells whether they have anything
+/// for a video at all, so whether it's worth trying again later.
+static NO_DOWNLOADS: LazyLock<Mutex<HashMap<&'static str, Rest>>> = LazyLock::new(Default::default);
+type Rest = (Instant, String);
+
+fn still(m: &Mutex<HashMap<&'static str, Rest>>, name: &str) -> Option<Rest> {
+    m.lock().get(name).filter(|r| Instant::now() < r.0).cloned()
+}
 
 fn resting(name: &str) -> Option<String> {
-    RESTING.lock().get(name).filter(|r| Instant::now() < r.0).map(|r| r.1.clone())
+    still(&RESTING, name).map(|r| r.1)
+}
+
+/// Why nothing can be downloaded from a source right now.
+fn no_downloads(name: &str) -> Option<Rest> {
+    still(&RESTING, name).or_else(|| still(&NO_DOWNLOADS, name))
 }
 
 /// When a source that is over its limit (not one that is just down) can be asked again, as unix time.
 fn back_at(name: &str) -> Option<i64> {
-    let g = RESTING.lock();
-    let (until, why) = g.get(name)?;
+    let (until, why) = no_downloads(name)?;
     let left = until.checked_duration_since(Instant::now())?;
     (why.contains("limit") || why.contains("too many")).then(|| chrono::Utc::now().timestamp() + left.as_secs() as i64)
 }
@@ -1021,14 +1377,23 @@ fn back_at(name: &str) -> Option<i64> {
 /// Leave a source alone for as long as it asked, if this error says so.
 fn rest_if_unavailable(name: &'static str, e: &anyhow::Error) -> bool {
     let Some(u) = e.downcast_ref::<Unavailable>() else { return false };
-    rest(name, u.wait, &u.why);
+    if u.why.contains("daily") && name != OpenSubtitles.name() {
+        // for the Stats page (OpenSubtitles tells its own numbers)
+        let back = chrono::Utc::now() + chrono::Duration::from_std(u.wait).unwrap_or_default();
+        STATS.quota(name, Some(0), Some(back.to_rfc3339()), true);
+    }
+    rest_in(if u.downloads { &NO_DOWNLOADS } else { &RESTING }, name, u.wait, &u.why);
     true
 }
 
 fn rest(name: &'static str, wait: Duration, why: &str) {
+    rest_in(&RESTING, name, wait, why)
+}
+
+fn rest_in(m: &Mutex<HashMap<&'static str, Rest>>, name: &'static str, wait: Duration, why: &str) {
     let (now, until) = (chrono::Local::now(), chrono::Local::now() + chrono::Duration::from_std(wait).unwrap_or_default());
     let day = if now.date_naive() == until.date_naive() { "" } else { "tomorrow at " };
-    RESTING.lock().insert(name, (Instant::now() + wait, format!("{why}, asking again after {day}{}", until.format("%H:%M"))));
+    m.lock().insert(name, (Instant::now() + wait, format!("{why}, asking again after {day}{}", until.format("%H:%M"))));
 }
 
 /// Sites that didn't answer at all, how often in a row. After two times, while other sites do answer, one is left
@@ -1050,7 +1415,7 @@ fn note_answers(answered: &[&'static str], silent: &[&'static str]) {
     }
 }
 
-pub static PROVIDERS: &[&dyn Provider] = &[&OpenSubtitles, &SubDL, &Wyzie, &Podnapisi, &Gestdown, &Yify];
+pub static PROVIDERS: &[&dyn Provider] = &[&SubSource, &Gestdown, &Yify, &Podnapisi, &Wyzie, &SubDL, &OpenSubtitles];
 
 pub fn enabled_names() -> Vec<&'static str> {
     PROVIDERS.iter().filter(|p| p.enabled()).map(|p| p.name()).collect()
@@ -1079,9 +1444,11 @@ pub struct Outcome {
 
 impl Outcome {
     /// Which sources couldn't be asked. Every way out of the search says so, also when all tries were used up.
-    fn with_resting(mut self) -> Outcome {
-        let names = enabled_names();
-        self.unavailable = names.iter().filter_map(|n| resting(n).map(|w| format!("{n}: {w}"))).collect();
+    /// `has`: the sources that have something for this video. One without downloads left only counts when it does.
+    fn with_resting(mut self, has: &HashSet<&'static str>) -> Outcome {
+        let mut names = enabled_names();
+        names.retain(|n| resting(n).is_some() || (has.contains(n) && no_downloads(n).is_some()));
+        self.unavailable = names.iter().filter_map(|n| no_downloads(n).map(|w| format!("{n}: {}", w.1))).collect();
         self.back = names.iter().filter_map(|n| back_at(n)).min();
         self
     }
@@ -1152,6 +1519,8 @@ pub fn for_each_subtitle(q: &Query, language: &str, video: &str, say: &dyn Fn(St
         }
         return out;
     }
+    // (SubDL's used to be kept with the rest of the address)
+    let skip: HashSet<String> = skip.iter().map(|k| if k.starts_with("SubDL:") { k.split('?').next().unwrap_or(k).to_string() } else { k.clone() }).collect();
     let skip_hi = config::flag("skip_hearing_impaired");
     let episode = q.kind == "episode" && q.episode > 0;
 
@@ -1198,15 +1567,40 @@ pub fn for_each_subtitle(q: &Query, language: &str, video: &str, say: &dyn Fn(St
     let mut texts: HashSet<Vec<u8>> = HashSet::new();
     let mut downloads = 0;
     let mut round = 0;
+    let known: HashSet<String> = rounds.iter().flat_map(|r| known_words(&r.0)).collect();
+    // sources with something for this video that can't be downloaded now, and searches a source has more for
+    let mut waiting: HashSet<&'static str> = HashSet::new();
+    let mut deeper: Vec<(&'static dyn Provider, Query, Wanted)> = vec![];
     loop {
         let mut cands = match rounds.get(round) {
             Some((q, w)) => {
                 if round > 0 {
                     say(format!("Looking under S{:02}E{:02} too", q.season, q.episode));
                 }
-                search_all(q, w, language, video, say)
+                let found = search_all(q, w, language, video, say);
+                for p in PROVIDERS.iter().filter(|p| found.iter().any(|c| c.more && c.provider == p.name())) {
+                    deeper.push((*p, q.clone(), w.clone()));
+                }
+                found
             }
-            None if round == rounds.len() && episode && out.used == 0 => {
+            // nothing so far was good enough: what costs extra to ask for
+            None if round == rounds.len() => {
+                let mut found = vec![];
+                for (p, q, w) in deeper.iter().filter(|d| resting(d.0.name()).is_none()) {
+                    match p.more(q, language) {
+                        Ok(l) => {
+                            say(format!("{}, looking further: {} result(s)", p.name(), l.len()));
+                            found.extend(l.into_iter().map(|c| Candidate { wanted: w.clone(), ..c }));
+                        }
+                        Err(e) => {
+                            rest_if_unavailable(p.name(), &e);
+                            say(format!("{}, looking further: search failed ({})", p.name(), short_err(&e)));
+                        }
+                    }
+                }
+                found
+            }
+            None if round == rounds.len() + 1 && episode && out.used == 0 => {
                 say("Nothing usable by season and episode number — trying the episode's own id and title".into());
                 let w = Wanted { places: rounds.iter().flat_map(|r| r.1.places.clone()).collect(), abs: rounds[0].1.abs, long: rounds[0].1.long };
                 OpenSubtitles.episode_fallback(q, language, say).into_iter().map(|c| Candidate { wanted: w.clone(), ..c }).collect()
@@ -1221,25 +1615,25 @@ pub fn for_each_subtitle(q: &Query, language: &str, video: &str, say: &dyn Fn(St
         }
         cands.retain(|c| !names::is_partial(&c.file) && (episode || !names::is_half(&c.file)));
         for c in cands.iter_mut() {
-            c.score += release_score(&c.release, &video_file).max(release_score(&c.file, &video_file)) - if c.hi && skip_hi { 8 } else { 0 };
+            c.fit += fit_score(&c.release, &video_file, &known).max(fit_score(&c.file, &video_file, &known)) - if c.hi && skip_hi { 8 } else { 0 };
             if episode {
                 // a file with two episodes: a subtitle for both of them is the one to have
                 if q.episode_end > 0 && [&c.release, &c.file].iter().any(|n| names::parse(n).eps.iter().any(|(s, a, b)| *s == q.season && *a <= q.episode && *b >= q.episode_end)) {
-                    c.score += 30;
+                    c.fit += 30;
                 }
                 let names = [plain(&c.release), plain(&c.file)];
                 let has = |t: &str| names.iter().any(|n| n.contains(t));
                 if our_name.chars().count() >= 6 && has(&our_name) {
-                    c.score += 20;
+                    c.fit += 20;
                 } else if other_names.iter().any(|t| has(t)) {
-                    c.score -= 20;
+                    c.fit -= 20;
                 }
             }
             if !episode && other_year(&c.release, &q.title, q.year) {
-                c.score -= 25;
+                c.fit -= 25;
             }
         }
-        cands.sort_by_key(|c| std::cmp::Reverse(c.score));
+        best_first(&mut cands);
         let mut packs_without = 0;
         for c in &cands {
             if round == 1 && out.used >= first_round && rounds.len() > 1 {
@@ -1261,7 +1655,13 @@ pub fn for_each_subtitle(q: &Query, language: &str, video: &str, say: &dyn Fn(St
             let raw = match cached {
                 Some(b) => Ok(b),
                 None => {
-                    if downloads >= MAX_DOWNLOADS || resting(c.provider).is_some() {
+                    if let Some((_, why)) = no_downloads(c.provider) {
+                        if waiting.insert(c.provider) {
+                            say(format!("{} has something for this video, but can't be used now ({why})", c.provider));
+                        }
+                        continue;
+                    }
+                    if downloads >= MAX_DOWNLOADS {
                         continue;
                     }
                     let Some(prov) = PROVIDERS.iter().find(|p| p.name() == c.provider) else { continue };
@@ -1284,12 +1684,13 @@ pub fn for_each_subtitle(q: &Query, language: &str, video: &str, say: &dyn Fn(St
                     say(format!("{} {}: {name}", if from_cache { "From a season pack already downloaded from" } else { "Downloaded from" }, c.provider));
                     out.used += 1;
                     if !use_sub(Found { text, provider: c.provider, key }) || out.used >= limit {
-                        return out.with_resting();
+                        return out.with_resting(&waiting);
                     }
                 }
                 Err(_) if from_cache => packs_without += 1,
                 Err(e) if rest_if_unavailable(c.provider, &e) => {
-                    say(format!("{}: {} — left alone for now, trying the others", c.provider, resting(c.provider).unwrap_or_default()));
+                    waiting.insert(c.provider);
+                    say(format!("{}: {} — left alone for now, trying the others", c.provider, no_downloads(c.provider).map(|w| w.1).unwrap_or_default()));
                 }
                 Err(e) => say(format!("{}: {name} not used — {}", c.provider, short_err(&e))),
             }
@@ -1298,7 +1699,14 @@ pub fn for_each_subtitle(q: &Query, language: &str, video: &str, say: &dyn Fn(St
             say(format!("{packs_without} season pack(s) downloaded earlier don't have this episode"));
         }
     }
-    out.with_resting()
+    out.with_resting(&waiting)
+}
+
+/// The order to try them in: first how well each fits this very video. Of those that fit equally well the one whose
+/// downloads are least scarce, and then the one its site thinks most of.
+fn best_first(cands: &mut [Candidate]) {
+    let scarce = |c: &Candidate| PROVIDERS.iter().find(|p| p.name() == c.provider).map(|p| p.scarce()).unwrap_or(0);
+    cands.sort_by_key(|c| (std::cmp::Reverse(c.fit), scarce(c), std::cmp::Reverse(c.score)));
 }
 
 #[cfg(test)]
@@ -1390,5 +1798,299 @@ mod tests {
         let v = json!({"data": [{"attributes": {"seasons": [{"season_number": 1, "episodes": [{"episode_number": 1, "title": "Pilot"}]}]}}]});
         assert_eq!(listed(&v), [Listed { season: 1, episode: 1, title: "Pilot".into() }]);
         assert!(listed(&json!({"errors": ["x"]})).is_empty());
+    }
+
+    #[test]
+    fn what_a_limit_says() {
+        let none = Value::Null;
+        // SubDL: only downloads are used up
+        let l = over_limit(None, &json!({"error": "api_download_limit_exceeded", "resetAt": "1970-01-01T05:00:00Z"}), 3600);
+        assert_eq!((l.why.as_str(), l.wait, l.downloads), ("daily download limit reached", 4 * HOUR, true));
+        // the newer way, without a time: until midnight
+        let l = over_limit(None, &json!({"error": {"code": "quota_exceeded", "message": "x"}}), 3600);
+        assert_eq!((l.why.as_str(), l.wait, l.downloads), ("daily limit reached", 23 * HOUR, false));
+        // Wyzie
+        let l = over_limit(Some(Duration::from_secs(7000)), &json!({"message": "Daily request limit reached"}), 0);
+        assert_eq!((l.why.as_str(), l.wait, l.downloads), ("daily limit reached", Duration::from_secs(7000), false));
+        // SubSource, the hour used up
+        let l = over_limit(None, &json!({"success": false, "retryAfter": 1200}), 0);
+        assert_eq!((l.why.as_str(), l.wait), ("too many requests", Duration::from_secs(1200)));
+        assert_eq!(over_limit(None, &none, 0).wait, Duration::from_secs(900));
+        assert_eq!(seconds_until("1970-01-01T00:02:00.000Z", 60), Some(60));
+        assert_eq!(seconds_until("1700000060", 1_700_000_000), Some(60));
+        assert_eq!(seconds_until("1700000060000", 1_700_000_000), Some(60));
+    }
+
+    #[test]
+    fn the_best_fit_first_then_the_least_scarce() {
+        let c = |provider, fit, score| Candidate { provider, fit, score, ..Default::default() };
+        let order = |mut v: Vec<Candidate>| { best_first(&mut v); v.iter().map(|c| c.provider).collect::<Vec<_>>() };
+        assert_eq!(order(vec![c("OpenSubtitles", 20, 28), c("SubDL", 20, 10), c("SubSource", 20, 5)]), ["SubSource", "SubDL", "OpenSubtitles"]);
+        assert_eq!(order(vec![c("SubSource", 20, 10), c("OpenSubtitles", 22, 15)]), ["OpenSubtitles", "SubSource"]);
+        assert_eq!(order(vec![c("SubSource", 40, 10), c("OpenSubtitles", 60, 15)]), ["OpenSubtitles", "SubSource"]);
+    }
+
+    #[test]
+    fn words_every_name_has_say_nothing() {
+        let q = titus(1);
+        let k = known_words(&q);
+        let v = "Titus (2000) - S01E01 - Sex with Pudding DVDRip x264.mkv";
+        assert_eq!(fit_score("Titus.S01E01.Sex.With.Pudding.HDTV", v, &k), 0);
+        assert_eq!(fit_score("DVDRip", v, &k), fit_score("Titus.S01E01.Sex.With.Pudding.DVDRip", v, &k));
+        assert!(fit_score("DVDRip", v, &k) > 0);
+    }
+
+    #[test]
+    fn uploaders_remarks() {
+        for t in ["Machine translated", "AI-translated from Korean", "translated with Google"] {
+            assert!(says_machine(t), "{t}");
+        }
+        assert!(!says_machine("Thanks to Kai, resynced. Deeply sorry for the delay"));
+        for t in ["SDH", "Retail, SDH included", "with hearing impaired text"] {
+            assert!(says_sound_notes(t), "{t}");
+        }
+        for t in ["SDH removed", "non-SDH", "No HI", "Synced to the DVD"] {
+            assert!(!says_sound_notes(t), "{t}");
+        }
+        assert!(says_foreign_parts("Foreign parts only"));
+        assert!(!says_foreign_parts("Foreign parts included"));
+    }
+
+    #[test]
+    fn the_right_title_on_subsource() {
+        let v = json!({"success": true, "data": [
+            {"movieId": 1, "title": "Titus", "releaseYear": 1999, "type": "movie"},
+            {"movieId": 2, "title": "Titus - Second Season", "releaseYear": 2000, "type": "tvseries"},
+            {"movieId": 3, "title": "Titus - First Season", "releaseYear": 2000, "type": "tvseries", "season": 1}]});
+        assert_eq!(pick_title(&v, &titus(1), true), Some(3));
+        assert_eq!(pick_title(&v, &titus(1), false), Some(3));
+        assert_eq!(pick_title(&v, &Query { season: 2, ..titus(1) }, true), Some(2));
+        assert_eq!(pick_title(&v, &Query { season: 3, ..titus(1) }, true), None);
+        let film = |title: &str, year| Query { kind: "movie".into(), title: title.into(), year, ..Default::default() };
+        assert_eq!(pick_title(&v, &film("Titus", 1999), false), Some(1));
+        assert_eq!(pick_title(&v, &film("Titus", 2013), false), None);
+        assert_eq!(pick_title(&v, &film("Titus Andronicus", 1999), false), None);
+    }
+
+    // ---- the sources against a local stand-in, with answers as their documentation shows them
+    struct Asked {
+        path: String,
+        head: String,
+    }
+    type Answer = (u16, Vec<(&'static str, String)>, Vec<u8>);
+    type Answers = Box<dyn Fn(&str) -> Answer + Send>;
+    static NET: LazyLock<Mutex<(Vec<Asked>, Option<Answers>)>> = LazyLock::new(|| {
+        use std::io::{BufRead, BufReader};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        std::env::set_var("CAPTIONARR_TEST_NET", format!("http://{}", l.local_addr().unwrap()));
+        std::thread::spawn(move || {
+            for c in l.incoming().flatten() {
+                let mut r = BufReader::new(c.try_clone().unwrap());
+                let (mut first, mut head) = (String::new(), String::new());
+                r.read_line(&mut first).unwrap();
+                loop {
+                    let mut line = String::new();
+                    if r.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    head += &line.to_lowercase();
+                }
+                let path = first.split(' ').nth(1).unwrap_or("").trim_start_matches('/').to_string();
+                let mut net = NET.lock();
+                let (status, headers, body) = net.1.as_ref().map(|f| f(&path)).unwrap_or((404, vec![], vec![]));
+                net.0.push(Asked { path, head });
+                drop(net);
+                let mut c = c;
+                let extra: String = headers.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
+                let _ = c.write_all(format!("HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n{extra}\r\n", body.len()).as_bytes());
+                let _ = c.write_all(&body);
+            }
+        });
+        Mutex::new((vec![], None))
+    });
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+    /// Only these sources, answering like this. Keep the guard for as long as the test runs.
+    fn stand_in(on: &[&str], f: impl Fn(&str) -> Answer + Send + 'static) -> parking_lot::MutexGuard<'static, ()> {
+        let g = ONE_AT_A_TIME.lock();
+        *NET.lock() = (vec![], Some(Box::new(f)));
+        let mut set: Vec<(String, String)> = PROVIDERS.iter().map(|p| p.name().to_lowercase())
+            .map(|n| (format!("use_{n}"), if on.contains(&n.as_str()) { "1" } else { "0" }.to_string())).collect();
+        for n in ["subsource", "subdl", "wyzie", "opensubtitles"] {
+            set.push((format!("{n}_api_key"), format!("secret-{n}")));
+        }
+        set.push(("language".into(), "en".into()));
+        config::set_for_test(set);
+        [&RESTING, &NO_DOWNLOADS].iter().for_each(|m| m.lock().clear());
+        SS_TITLES.lock().clear();
+        SS_SEASONS.lock().clear();
+        OS_SHOWS.lock().clear();
+        PACKS.lock().clear();
+        g
+    }
+    fn js(v: Value) -> Answer {
+        (200, vec![("content-type", "application/json".into())], v.to_string().into_bytes())
+    }
+    fn asked(what: &str) -> usize {
+        NET.lock().0.iter().filter(|a| a.path.contains(what)).count()
+    }
+    fn titus(episode: i64) -> Query {
+        Query { kind: "episode".into(), title: if episode == 1 { "Sex with Pudding" } else { "Dad's Dead" }.into(), year: 2000, series_title: "Titus".into(),
+                series_imdb: "tt0205700".into(), season: 1, episode, ..Default::default() }
+    }
+    fn srt(line: &str) -> String {
+        format!("1\n00:00:01,000 --> 00:00:02,000\n{line}\n")
+    }
+    /// (text and source of what was handed over, how it ended, what was said). `take`: how many until one is good enough.
+    fn look(q: &Query, video: &str, take: usize) -> (Vec<(String, &'static str)>, Outcome, String) {
+        let said = std::cell::RefCell::new(String::new());
+        let mut got = vec![];
+        let o = for_each_subtitle(q, "en", video, &|s| *said.borrow_mut() += &format!("{s}\n"), 5, &HashSet::new(), |f| {
+            got.push((f.text, f.provider));
+            got.len() < take
+        });
+        let said = said.into_inner();
+        assert!(!said.contains("secret-"), "{said}");
+        (got, o, said)
+    }
+    fn ss_row(id: i64, release: &[&str]) -> Value {
+        json!({"subtitleId": id, "link": format!("/subtitle/titus/english/{id}"), "language": "english", "releaseInfo": release, "commentary": "",
+               "hearingImpaired": false, "foreignParts": false, "uploaderId": 1, "contributors": []})
+    }
+    fn ss_title() -> Answer {
+        js(json!({"success": true, "data": [{"movieId": 77, "title": "Titus - First Season", "alternateTitle": "", "releaseYear": 2000, "type": "tvseries", "season": 1}]}))
+    }
+
+    #[test]
+    fn subsource_finds_the_episode_and_keeps_the_key_to_itself() {
+        let _g = stand_in(&["subsource"], |p| match p {
+            _ if p.starts_with("api.subsource.net/api/v1/movies/search") => ss_title(),
+            _ if p.starts_with("api.subsource.net/api/v1/subtitles?") => {
+                let (mut machine, mut parts, mut german) = (ss_row(2, &["Titus.S01E01.DVDRip.x264"]), ss_row(3, &["Titus.S01E01.DVDRip.x264"]), ss_row(4, &["Titus.S01E01.DVDRip.x264"]));
+                machine["commentary"] = json!("Machine translated");
+                parts["foreignParts"] = json!(true);
+                german["language"] = json!("german");
+                js(json!({"success": true, "data": [ss_row(1, &["Titus.S01E02.DVDRip.x264"]), machine, parts, german,
+                    ss_row(5, &["Titus.S01E01.HDTV"]), ss_row(6, &["Titus.S01E01.HDTV", "Titus.S01E01.DVDRip.x264"])]}))
+            }
+            "api.subsource.net/api/v1/subtitles/6/download" => (302, vec![("location", "https://files.example.com/6.zip".into())], vec![]),
+            "files.example.com/6.zip" => (200, vec![], zip_of(&[("Titus.S01E01.srt", &srt("six"))])),
+            _ => (500, vec![], vec![]),
+        });
+        let (got, o, said) = look(&titus(1), "Titus (2000) - S01E01 - Sex with Pudding DVDRip x264.mkv", 1);
+        assert_eq!(got, [(srt("six"), "SubSource")], "{said}");
+        assert!(said.contains("SubSource: 2 result(s)") && o.unavailable.is_empty(), "{said}");
+        let net = NET.lock();
+        for a in &net.0 {
+            assert!(!a.path.contains("secret"), "the key is in an address");
+            assert_eq!(a.head.contains("x-api-key: secret-subsource"), a.path.starts_with("api.subsource.net"), "{}", a.path);
+        }
+        let list = net.0.iter().find(|a| a.path.contains("/subtitles?")).unwrap();
+        for part in ["movieId=77", "language=english", "seasonNumber=1", "episodeNumber=1"] {
+            assert!(list.path.contains(part), "{}", list.path);
+        }
+    }
+
+    #[test]
+    fn a_season_pack_from_subsource_serves_every_episode() {
+        let _g = stand_in(&["subsource"], |p| match p {
+            _ if p.contains("/movies/search") => ss_title(),
+            _ if p.contains("episodeNumber=") => js(json!({"success": true, "data": []})),
+            _ if p.contains("/subtitles?") => js(json!({"success": true, "data": [ss_row(8, &["DVDRip"]), ss_row(9, &["Titus.S01.DVDRip.x264"]), ss_row(10, &["Titus.S02.DVDRip"])]})),
+            _ if p.ends_with("/subtitles/9/download") => (200, vec![], zip_of(&[("Titus.S01E01.srt", &srt("one")), ("Titus.S01E02.srt", &srt("two"))])),
+            _ => (500, vec![], vec![]),
+        });
+        assert_eq!(look(&titus(1), "Titus - S01E01.mkv", 1).0, [(srt("one"), "SubSource")]);
+        assert_eq!(look(&titus(2), "Titus - S01E02.mkv", 1).0, [(srt("two"), "SubSource")]);
+        assert_eq!((asked("/download"), asked("/movies/search")), (1, 1));
+        assert_eq!(look(&titus(3), "Titus - S01E03.mkv", 1).0, []); // it isn't in there
+    }
+
+    #[test]
+    fn subsource_over_its_limit_is_left_alone() {
+        let _g = stand_in(&["subsource"], |_| (429, vec![("content-type", "application/json".into())], json!({"success": false, "message": "Rate limit exceeded", "retryAfter": 30000}).to_string().into_bytes()));
+        let (_, o, _) = look(&titus(1), "a.mkv", 1);
+        assert!(o.back.is_some() && o.unavailable[0].starts_with("SubSource: daily limit reached"), "{:?}", o.unavailable);
+        let n = asked("");
+        look(&titus(2), "a.mkv", 1);
+        assert_eq!(asked(""), n);
+    }
+
+    #[test]
+    fn a_wrong_subsource_key_is_named() {
+        let _g = stand_in(&["subsource"], |_| (401, vec![], vec![]));
+        let e = SubSource.search(&titus(1), "en", "a.mkv").unwrap_err().to_string();
+        assert!(e.contains("refused") && e.contains("HTTP 401"), "{e}");
+    }
+
+    #[test]
+    fn wyzie_is_asked_no_more_than_needed() {
+        let row = |n: &str| json!([{"id": n, "url": format!("https://sub.wyzie.io/c/{n}?tok=t"), "format": "srt", "language": "en", "isHearingImpaired": false, "source": n,
+                                    "release": "Titus.S01E01.DVDRip", "ai": false, "machine": false}]);
+        let _g = stand_in(&["wyzie"], move |p| match p {
+            _ if p.contains("source=charlie") && p.ends_with("episode=1") => js(row("charlie")),
+            _ if p.contains("source=charlie") => (404, vec![], vec![]),
+            _ if p.contains("source=xray") => js(row("xray")),
+            _ if p.contains("/c/charlie") => (200, vec![], srt("first").into_bytes()),
+            _ => (200, vec![], srt("second").into_bytes()),
+        });
+        // the first one fits: one search
+        assert_eq!(look(&titus(1), "a.mkv", 1).0, [(srt("first"), "Wyzie")]);
+        assert_eq!((asked("source=charlie"), asked("source=xray")), (1, 0));
+        // it doesn't: the other source is asked too
+        assert_eq!(look(&titus(1), "a.mkv", 9).0, [(srt("first"), "Wyzie"), (srt("second"), "Wyzie")]);
+        assert_eq!(asked("source=xray"), 1);
+        // the first has nothing
+        NET.lock().0.clear();
+        let q = Query { episode: 2, ..titus(1) };
+        assert_eq!(look(&q, "a.mkv", 1).0.len(), 0); // (named for episode 1)
+        assert_eq!((asked("source=charlie"), asked("source=xray")), (1, 1));
+    }
+
+    #[test]
+    fn subdl_without_downloads_left_is_still_searched() {
+        let _g = stand_in(&["subdl"], |p| match p {
+            _ if p.ends_with("episode_number=1") =>
+                js(json!({"status": true, "results": [], "subtitles": [{"release_name": "Titus.S01E01.DVDRip", "url": "/subtitle/1-2.zip?api_key=secret-subdl", "season": 1, "episode": 1, "hi": false, "full_season": false}]})),
+            _ if p.contains("/subtitles?") => js(json!({"status": true, "results": [], "subtitles": []})),
+            _ => (429, vec![("retry-after", "7200".into())], json!({"error": "api_download_limit_exceeded"}).to_string().into_bytes()),
+        });
+        let (got, o, _) = look(&titus(1), "a.mkv", 1);
+        assert!(got.is_empty() && o.back.is_some(), "{:?}", o.unavailable);
+        assert!(o.unavailable[0].starts_with("SubDL: daily download limit reached"));
+        {
+            let net = NET.lock();
+            let d = net.0.iter().find(|a| a.path.starts_with("dl.subdl.com")).unwrap();
+            assert!(d.path == "dl.subdl.com/subtitle/1-2.zip" && d.head.contains("x-api-key: secret-subdl"), "{}", d.path);
+        }
+        // it has nothing for this one, and says so: no reason to try again later
+        let (_, o, said) = look(&titus(2), "b.mkv", 1);
+        assert!(o.back.is_none() && o.unavailable.is_empty(), "{said}");
+        // it still has the first one: worth another try, without asking for the download again
+        let (_, o, said) = look(&titus(1), "a.mkv", 1);
+        assert!(o.back.is_some() && said.contains("SubDL has something for this video"), "{said}");
+        assert_eq!(asked("dl.subdl.com"), 1);
+    }
+
+    #[test]
+    fn opensubtitles_downloads_are_spent_last() {
+        fn os(hash: bool) -> Value {
+            json!({"data": [{"attributes": {"release": "Titus.S01E01.DVDRip", "moviehash_match": hash, "from_trusted": true, "download_count": 900000,
+                "feature_details": {"season_number": 1, "episode_number": 1}, "files": [{"file_id": 5, "file_name": "Titus.S01E01.DVDRip.srt"}]}}]})
+        }
+        for (hash, first) in [(false, "SubSource"), (true, "OpenSubtitles")] {
+            let _g = stand_in(&["subsource", "opensubtitles"], move |p| match p {
+                _ if p.contains("/movies/search") => ss_title(),
+                _ if p.starts_with("api.subsource.net") && p.contains("/subtitles?") => js(json!({"success": true, "data": [ss_row(6, &["Titus.S01E01.DVDRip"])]})),
+                _ if p.starts_with("api.subsource.net") => (200, vec![], zip_of(&[("Titus.S01E01.srt", &srt("ss"))])),
+                _ if p.contains("/api/v1/subtitles?") => js(os(hash)),
+                _ if p.contains("/api/v1/download") => js(json!({"link": "https://dl.example.com/5", "remaining": 19})),
+                _ if p.contains("dl.example.com") => (200, vec![], srt("os").into_bytes()),
+                _ => js(json!({"data": []})),
+            });
+            let (got, _, said) = look(&titus(1), "Titus - S01E01 DVDRip.mkv", 1);
+            assert_eq!(got[0].1, first, "{said}");
+            assert_eq!(asked("/api/v1/download"), hash as usize);
+        }
     }
 }

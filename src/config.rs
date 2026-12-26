@@ -22,6 +22,8 @@ pub const FIELDS: &[(&str, &str, &str)] = &[
     ("use_wyzie", "USE_WYZIE", "1"),
     ("wyzie_api_key", "WYZIE_API_KEY", ""),
     ("use_yify", "USE_YIFY", "1"),
+    ("use_subsource", "USE_SUBSOURCE", "1"),
+    ("subsource_api_key", "SUBSOURCE_API_KEY", ""),
     ("skip_hearing_impaired", "SKIP_HEARING_IMPAIRED", "1"),
     ("max_offset_seconds", "MAX_OFFSET_SECONDS", "180"),
     ("refresh_jellyfin", "REFRESH_JELLYFIN", "1"),
@@ -47,7 +49,7 @@ pub const FIELDS: &[(&str, &str, &str)] = &[
     ("port", "CAPTIONARR_PORT", "5895"),
 ];
 pub const SECRET_FIELDS: &[&str] =
-    &["jellyfin_api_key", "opensubtitles_api_key", "opensubtitles_password", "subdl_api_key", "wyzie_api_key"];
+    &["jellyfin_api_key", "opensubtitles_api_key", "opensubtitles_password", "subdl_api_key", "wyzie_api_key", "subsource_api_key"];
 
 static CACHE: Mutex<Option<(Instant, Map<String, Value>)>> = Mutex::new(None);
 static SAVE_LOCK: Mutex<()> = Mutex::new(());
@@ -125,8 +127,19 @@ pub fn all() -> Map<String, Value> {
         };
         out.insert(key.to_string(), Value::String(v));
     }
+    #[cfg(test)]
+    out.extend(FOR_TEST.lock().iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))));
     *CACHE.lock() = Some((Instant::now(), out.clone()));
     out
+}
+
+#[cfg(test)]
+static FOR_TEST: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub fn set_for_test(values: Vec<(String, String)>) {
+    *FOR_TEST.lock() = values;
+    *CACHE.lock() = None;
 }
 
 pub fn get(key: &str) -> String {
@@ -151,7 +164,22 @@ pub fn site_language(site: &str, language: &str) -> String {
         ("SubDL", "pt") if set == "pt-br" => "BR_PT".into(),
         ("SubDL", l) => l.to_uppercase(),
         ("YIFY", "pt") if set == "pt-br" => "brazilian portuguese".into(),
+        ("SubSource", "pt") if set == "pt-br" => "brazilian_portuguese".into(),
+        ("SubSource", l) => subsource_language(l).into(),
         (_, l) => l.into(),
+    }
+}
+
+/// SubSource goes by the English name of a language, a few with a spelling of its own.
+fn subsource_language(l: &str) -> &str {
+    match l {
+        "en" => "english", "es" => "spanish", "fr" => "french", "de" => "german", "it" => "italian", "pt" => "portuguese", "nl" => "dutch",
+        "sv" => "swedish", "no" => "norwegian", "da" => "danish", "fi" => "finnish", "pl" => "polish", "ru" => "russian", "ja" => "japanese",
+        "ko" => "korean", "zh" => "chinese_bg_code", "ar" => "arabic", "tr" => "turkish", "bg" => "bulgarian", "ca" => "catalan", "cs" => "czech",
+        "el" => "greek", "et" => "estonian", "fa" => "farsi_persian", "he" => "hebrew", "hi" => "hindi", "hr" => "croatian", "hu" => "hungarian",
+        "id" => "indonesian", "is" => "icelandic", "lt" => "lithuanian", "lv" => "latvian", "ms" => "malay", "ro" => "romanian", "sk" => "slovak",
+        "sl" => "slovenian", "sr" => "serbian", "th" => "thai", "uk" => "ukrainian", "vi" => "vietnamese",
+        other => other,
     }
 }
 
@@ -256,6 +284,16 @@ mod tests {
         }
         assert!(!unchanged_secret("subdl_api_key", &json!("newkey")));
         assert!(!unchanged_secret("language", &json!("")));
+    }
+
+    #[test]
+    fn every_key_is_a_secret_and_has_a_card() {
+        let page = include_str!("../ui/js/settings.js");
+        for (k, _, _) in FIELDS.iter().filter(|f| f.0.ends_with("_api_key") || f.0.ends_with("_password")) {
+            assert!(SECRET_FIELDS.contains(k), "{k}");
+            assert!(page.matches(&format!("\"{k}\"")).count() >= 2, "{k} is missing on the settings page");
+        }
+        assert_eq!(site_language("SubSource", "en"), "english");
     }
 
     #[test]

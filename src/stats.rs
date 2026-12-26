@@ -67,6 +67,9 @@ impl Stats {
                 }
             }
         }
+        if cfg!(test) {
+            return; // not into the real numbers of whoever runs the tests
+        }
         let _ = paths::write_atomic(&paths::file("stats.json"), data.to_string().as_bytes());
     }
 
@@ -135,6 +138,11 @@ impl Stats {
                              "failed": g("failed") + g("not_found")}));
         }
         data["history"] = json!(hist);
+        // "none left" is over once the time for new ones has come
+        if let Some(q) = data["quotas"].as_object_mut() {
+            let past = |t: &str| chrono::DateTime::parse_from_rfc3339(t).map(|t| t <= chrono::Utc::now()).unwrap_or(false);
+            q.retain(|_, v| !v["reset"].as_str().map(past).unwrap_or(false));
+        }
         if let Some(o) = data.as_object_mut() {
             o.remove("days");
         }

@@ -5,8 +5,8 @@
 Finds, syncs and cleans up the subtitles of your [Jellyfin](https://jellyfin.org) movies and shows. One program for Windows
 with its own window, and the same page on your phone.
 
-* **Finds** a subtitle for videos without one: OpenSubtitles, SubDL, Wyzie, Podnapisi, Gestdown, YIFY. A download only stays
-  when it fits the video.
+* **Finds** a subtitle for videos without one: SubSource, OpenSubtitles, SubDL, Wyzie, Podnapisi, Gestdown, YIFY. A download
+  only stays when it fits the video.
 * **Looks after new episodes** if you switch that on: each new one gets a subtitle and a timing check by itself, and is tried again
   over a week when no subtitle is out yet.
 * **Joins subtitles** for files that hold two or more episodes.
@@ -34,7 +34,17 @@ You need Windows 10 or 11 (64-bit) and a Jellyfin server.
    **Run anyway**. If the firewall asks, allow **private** networks only.
 3. In **Settings → Jellyfin**, fill in the address of your server and an API key (in Jellyfin: Dashboard → API Keys → +).
 4. In **Settings → Subtitles**, pick your language. In **Settings → Sources**, add the free keys you want to use. Podnapisi,
-   Gestdown and YIFY work without one.
+   Gestdown and YIFY work without one. Free accounts are enough:
+
+   | Source | What it has | Free, per day | Where to get the key |
+   |---|---|---|---|
+   | SubSource | movies and shows | 7,200 searches and downloads together | an account at [subsource.net](https://subsource.net), then the API tab of the account page |
+   | Wyzie | movies and shows | 1,000 searches and downloads together | [sub.wyzie.io/redeem](https://sub.wyzie.io/redeem), with a Gmail address |
+   | SubDL | movies and shows | 2,000 searches, 50 downloads | an account at subdl.com, then [subdl.com/panel/api](https://subdl.com/panel/api) |
+   | OpenSubtitles | movies and shows | 20 downloads | an account at [opensubtitles.com](https://www.opensubtitles.com), then its API page |
+
+   The subtitle that fits the video best is always taken first. When two fit equally well, it comes from the site with the most
+   downloads to spare. A site that has none left is still searched, so you can see whether it's worth trying again later.
 
 The first start downloads ffmpeg (about 140 MB). Deep sync downloads its speech model the first time it's used. Looking into
 every video of a big library takes a while, up to some hours; you can use Captionarr meanwhile, and what is inside each video
@@ -93,6 +103,7 @@ OPENSUBTITLES_USERNAME=
 OPENSUBTITLES_PASSWORD=
 SUBDL_API_KEY=
 WYZIE_API_KEY=
+SUBSOURCE_API_KEY=
 CAPTIONARR_USERNAME=
 CAPTIONARR_PASSWORD=
 CAPTIONARR_PORT=5895
