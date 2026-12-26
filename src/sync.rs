@@ -584,6 +584,18 @@ fn audio_of(job: &Job, video: &str, language: &str, progress: &dyn Fn(f64)) -> a
     Ok(r)
 }
 
+/// How clearly these lines, as they are timed now, stand out in the video's sound (5 and more: no doubt).
+pub fn clarity(job: &Job, video: &str, spans: &[(i64, i64)]) -> Option<f64> {
+    let r = audio_of(job, video, &config::language(), &|_| {}).ok()?;
+    let f = Scorer::new(&r).search(spans, 15_000).near;
+    tracing::info!("a part of {} lines: clarity {:.1} at {:+} ms", spans.len(), f.clarity, f.shift);
+    // a clear match somewhere else isn't one here
+    Some(if f.shift.abs() <= 1500 && f.ratio == 1.0 { f.clarity } else { f.clarity.min(DOUBTFUL - 0.5) })
+}
+
+/// Clear enough, for lines that are about in place already.
+pub const CLEAR: f64 = CLEAR_NEAR;
+
 /// Sync one subtitle file in place. Returns (ok, short description); ok is false when the subtitle doesn't fit the
 /// video or couldn't be handled (the file is unchanged then). The verdict is in the job note "_verdict".
 pub fn sync(job: &Job, video: &str, sub: &Path, lo: f64, hi: f64, force_deep: bool) -> (bool, String) {

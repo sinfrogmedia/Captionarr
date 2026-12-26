@@ -26,6 +26,11 @@ static HTTP: LazyLock<reqwest::blocking::Client> = LazyLock::new(|| {
         .expect("http")
 });
 
+/// (season, first, last) episode a file name says it holds, when it names more than one.
+pub fn episodes_in_name(name: &str) -> Option<(i64, i64, i64)> {
+    names::parse(&crate::library::stem_of(name)).eps.first().copied().filter(|(_, a, b)| b > a)
+}
+
 /// Nothing a subtitle site sends should be bigger than this (a whole-show pack is a few MB).
 const MAX_BYTES: u64 = 60 * 1024 * 1024;
 
@@ -41,6 +46,8 @@ pub struct Query {
     pub series_tvdb: String,
     pub season: i64,
     pub episode: i64,
+    /// the last episode in the file when it holds several, else 0
+    pub episode_end: i64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1112,6 +1119,8 @@ pub fn for_each_subtitle(q: &Query, language: &str, video: &str, say: &dyn Fn(St
     // test builds only: serve subtitles from a local folder instead of the internet
     #[cfg(debug_assertions)]
     if let Ok(dir) = std::env::var("CAPTIONARR_TEST_SUBS") {
+        // (a folder "E02" in it holds what there is for episode 2)
+        let dir = Some(format!("{dir}/E{:02}", q.episode)).filter(|d| std::path::Path::new(d).is_dir()).unwrap_or(dir);
         let mut files: Vec<_> = std::fs::read_dir(&dir).map(|r| r.filter_map(|e| e.ok()).map(|e| e.path()).collect()).unwrap_or_default();
         files.sort();
         say(format!("Test source: {} result(s)", files.len()));
@@ -1194,6 +1203,10 @@ pub fn for_each_subtitle(q: &Query, language: &str, video: &str, say: &dyn Fn(St
         for c in cands.iter_mut() {
             c.score += release_score(&c.release, &video_file).max(release_score(&c.file, &video_file)) - if c.hi && skip_hi { 8 } else { 0 };
             if episode {
+                // a file with two episodes: a subtitle for both of them is the one to have
+                if q.episode_end > 0 && [&c.release, &c.file].iter().any(|n| names::parse(n).eps.iter().any(|(s, a, b)| *s == q.season && *a <= q.episode && *b >= q.episode_end)) {
+                    c.score += 30;
+                }
                 let names = [plain(&c.release), plain(&c.file)];
                 let has = |t: &str| names.iter().any(|n| n.contains(t));
                 if our_name.chars().count() >= 6 && has(&our_name) {

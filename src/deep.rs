@@ -14,7 +14,7 @@ use crate::sync::{self, Verdict};
 use crate::{config, engine, paths, setup, tools, wordalign};
 
 /// % of lines heard from which a deep sync counts as good
-const SURE_COVERAGE: f64 = 45.0;
+pub const SURE_COVERAGE: f64 = 45.0;
 
 const CHUNK_SECS: u64 = 1200; // audio is transcribed in 20-minute pieces
 /// Pause after one speech-to-text run before the next may start (another video), so the computer gets breathing
@@ -342,6 +342,20 @@ fn parse_words(v: &Value) -> Vec<(String, f64, f64)> {
         .flatten()
         .filter_map(|w| Some((w[0].as_str()?.to_string(), w[1].as_f64()?, w[2].as_f64()?)))
         .collect()
+}
+
+/// The share of a subtitle's lines that are said in one stretch of the video (seconds). None: it can't be told.
+pub fn share_said(job: &Job, video: &str, file: &crate::subs::SubFile, from: f64, to: f64) -> Option<f64> {
+    if !config::flag("deep_sync") || job.noted("_deep_unavailable") == true {
+        return None;
+    }
+    let lang = config::language();
+    let pick = engine::pick_audio(video, &lang, engine::Purpose::Words);
+    if pick.none_in_language || pick.dub || pick.guessed {
+        return None;
+    }
+    let words: Vec<_> = transcript(job, video, 90.0, 95.0).ok()?.into_iter().filter(|w| w.1 >= from && w.1 <= to).collect();
+    (real_words(&words) >= 50).then(|| wordalign::retime(file, &words).2.coverage)
 }
 
 /// Retime every line of `sub` from the transcript. Some((ok, info)) when it decided; None if it couldn't run.

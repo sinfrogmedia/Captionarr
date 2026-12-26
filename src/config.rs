@@ -35,6 +35,8 @@ pub const FIELDS: &[(&str, &str, &str)] = &[
     ("auto_queue_pictures", "AUTO_QUEUE_PICTURES", "1"),
     // Convert picture subtitles (Blu-ray) to text; a few unclear words are named, with more the picture one is kept
     ("ocr_pictures", "OCR_PICTURES", "1"),
+    // new episodes and movies get a subtitle by themselves
+    ("new_videos", "NEW_VIDEOS", "0"),
     // .ass subtitles become plain .srt after a sync, download or export (many TVs can't show .ass)
     ("ass_to_srt", "ASS_TO_SRT", "1"),
     // Only needed when Jellyfin sees the files under different paths than this computer does

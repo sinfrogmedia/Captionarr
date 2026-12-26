@@ -434,6 +434,10 @@ impl Jobs {
     /// Add jobs that wait "on hold" until released (found automatically): (item id, mode). Items already in the
     /// queue are skipped. Returns how many were added.
     pub fn add_held(&self, items: &[(String, &str)]) -> usize {
+        self.add_offers(items, "Found automatically: only a picture subtitle — on hold until you start it")
+    }
+
+    pub fn add_offers(&self, items: &[(String, &str)], why: &str) -> usize {
         let items: Vec<(Item, &str)> = items.iter().filter_map(|(id, mode)| Some((LIBRARY.get(id)?, *mode))).collect();
         let busy = self.busy_items();
         let mut g = self.inner.lock();
@@ -451,7 +455,7 @@ impl Jobs {
                 "id": crate::auth::hex(&b), "item_id": id, "series_id": it.series_id,
                 "series": if it.kind == "episode" { it.series_title.clone() } else { String::new() },
                 "title": Self::title(&it), "mode": mode, "status": "queued", "held": true, "auto": true, "stage": "On hold", "progress": 0,
-                "message": "Found automatically: only a picture subtitle — on hold until you start it", "log": [],
+                "message": why, "log": [],
                 "created": now_hms(), "finished": null, "seq": seq,
             }));
             added += 1;
@@ -1117,7 +1121,7 @@ fn file_name(p: &Path) -> String {
 fn query_for(it: &Item) -> Query {
     let mut q = Query {
         kind: it.kind.clone(), title: it.title.clone(), year: it.year, imdb: it.imdb.clone(),
-        season: it.season, episode: it.episode, series_title: it.series_title.clone(), ..Default::default()
+        season: it.season, episode: it.episode, episode_end: it.episode_end, series_title: it.series_title.clone(), ..Default::default()
     };
     if it.kind == "episode" {
         if let Some(s) = LIBRARY.series_of(it) {
@@ -1348,6 +1352,9 @@ fn run(job: &Job, item_id: &str) -> (bool, String) {
         let (ok, mut info) = sync_file(job, &it, &video, sub, lo, lo + span, mode == "deep");
         // sync clears the flag for a good one: a doubtful one before it still needs its look
         look |= job.noted("warn") == true || (ok && job.noted("_verdict") == "wrong");
+        if it.episode_end > it.episode && info.contains("it stops at minute") {
+            info += &format!(". This file holds episodes {} to {}, and the subtitle is for the first one: “Find another” looks for the rest and joins them", it.episode, it.episode_end);
+        }
         let mut name = file_name(sub);
         if ok && tosrt::wanted(sub) {
             match tosrt::convert_file(job, &it, &video, sub, &before) {
@@ -1495,7 +1502,14 @@ fn download_best(job: &Job, it: &Item, video: &str, language: &str, deep: bool, 
     let mut bad: Vec<String> = vec![];
     let mut failed: Option<String> = None;
     let mut tries = 0;
-    let o = providers::for_each_subtitle(&query_for(it), language, video, &|s| job.say(s), TRIES, &rejected(video), |f| {
+    // a file with several episodes: subtitles that only cover a part of it are kept for joining
+    let double = it.episode_end > it.episode && pics.is_none();
+    let length = if double { crate::engine::duration(video).unwrap_or(0.0) * 1000.0 } else { 0.0 };
+    let mut halves: Vec<Part> = vec![];
+    if double {
+        job.say(format!("This file holds episodes {} to {}", it.episode, it.episode_end));
+    }
+    let o = providers::for_each_subtitle(&query_for(it), language, video, &|s| job.say(s), if double { 2 } else { TRIES }, &rejected(video), |f| {
         if job.cancelled() {
             return false;
         }
@@ -1519,6 +1533,12 @@ fn download_best(job: &Job, it: &Item, video: &str, language: &str, deep: bool, 
                 bad.push(f.key);
                 return true;
             }
+        }
+        let half = double && is_a_part(&f.text, length, it.episode_end - it.episode + 1);
+        if half {
+            job.say(format!("That one is for one episode only {more}"));
+            halves.push(Part { text: f.text, provider: f.provider });
+            return halves.len() < 2;
         }
         let lo = 20.0 + (tries - 1) as f64 * 25.0;
         let (ok, info) = sync_file(job, it, video, &sub, lo, (lo + 25.0).min(95.0), deep);
@@ -1559,6 +1579,17 @@ fn download_best(job: &Job, it: &Item, video: &str, language: &str, deep: bool, 
         }
         true
     });
+    if double && !job.cancelled() && failed.is_none() && !best.as_ref().map(|b| b.good).unwrap_or(false) {
+        match join_episodes(job, it, video, language, deep, length, halves, not) {
+            Ok(k) => best = Some(k),
+            Err(why) => {
+                job.say(why.clone());
+                if best.is_none() {
+                    failed = Some(why);
+                }
+            }
+        }
+    }
     // what the tries wrote into the history was about files that never got next to the video
     HISTORY.put_back(video, &it.id, record);
     reject(video, &bad);
@@ -1573,6 +1604,160 @@ fn download_best(job: &Job, it: &Item, video: &str, language: &str, deep: bool, 
         _ => Err(format!("Tried {tries} subtitle{} — none fit this video{}", if tries == 1 { "" } else { "s" },
                          if o.unavailable.is_empty() { String::new() } else { format!(" (not all sources could be asked: {})", o.unavailable.join("; ")) })),
     }
+}
+
+/// A subtitle for one of the episodes in a file.
+struct Part {
+    text: String,
+    provider: &'static str,
+}
+
+fn parse_text(text: &str) -> crate::subs::SubFile {
+    crate::subs::SubFile::parse(text, if text.trim_start().starts_with("[Script Info]") { "ass" } else { "srt" })
+}
+
+/// Its last line comes long before the end of a video that holds `parts` episodes.
+fn is_a_part(text: &str, length_ms: f64, parts: i64) -> bool {
+    let last = parse_text(text).spans().iter().map(|s| s.1).max().unwrap_or(0) as f64;
+    // (part of the way between "one episode's worth" and "nearly all of it")
+    length_ms > 0.0 && last > 0.0 && last < length_ms * (1.0 / parts as f64 + 1.0) / 2.0 * 0.95
+}
+
+/// One subtitle out of one for each episode, every part put where its episode begins by an even split. The sync then
+/// moves each part to where it really belongs.
+fn join_texts(texts: &[&str], length_ms: f64) -> String {
+    let mut lines: Vec<(i64, i64, String)> = vec![];
+    for (i, t) in texts.iter().enumerate() {
+        let at = (length_ms * i as f64 / texts.len() as f64) as i64;
+        let plain = if t.trim_start().starts_with("[Script Info]") { crate::tosrt::convert(&parse_text(t)).map(|x| x.0).unwrap_or_default() } else { t.to_string() };
+        let f = crate::subs::SubFile::parse(&plain, "srt");
+        lines.extend(f.cues.iter().filter(|c| c.end > c.start).map(|c| (c.start + at, c.end + at, c.text.clone())));
+    }
+    lines.iter().enumerate().map(|(i, (a, b, t))| format!("{}\n{} --> {}\n{t}\n\n", i + 1, crate::subs::fmt_srt(*a), crate::subs::fmt_srt(*b))).collect()
+}
+
+/// The names of the episodes in a file, from its own name ("… - S03E17-E18 - Rock-a-Bye Ed + O-Ed Eleven WEBDL").
+fn part_titles(video: &str, n: usize) -> Vec<String> {
+    let stem = library::stem_of(video);
+    let name = stem.rsplit(" - ").next().unwrap_or("");
+    static REST: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\s+(web(-?dl|rip)?|hdtv|sdtv|dvd(rip)?|blu-?ray|remux|raw-?hd|\d{3,4}p)\b.*$").unwrap());
+    let name = REST.replace(name, "");
+    let v: Vec<String> = name.split(" + ").map(|t| t.split(" [").next().unwrap_or("").trim().to_string()).collect();
+    if v.len() == n { v } else { vec![String::new(); n] }
+}
+
+/// No subtitle for the whole file: one for each of its episodes, joined.
+#[allow(clippy::too_many_arguments)]
+fn join_episodes(job: &Job, it: &Item, video: &str, language: &str, deep: bool, length: f64, first: Vec<Part>, not: Option<&str>) -> Result<Kept, String> {
+    let n = (it.episode_end - it.episode + 1) as usize;
+    if length <= 0.0 || n > 4 {
+        return Err(format!("No subtitle for all {n} episodes in this file was found"));
+    }
+    job.set(Some("Searching"), Some(45.0), Some("No subtitle for the whole file: looking for one for each episode, to join them…".into()));
+    let titles = part_titles(video, n);
+    let mut lists: Vec<Vec<Part>> = vec![];
+    for (i, title) in titles.iter().enumerate() {
+        let mut list = if i == 0 { vec![] } else { Vec::with_capacity(2) };
+        if i == 0 {
+            list.extend(first.iter().map(|p| Part { text: p.text.clone(), provider: p.provider }));
+        }
+        if list.is_empty() {
+            let q = Query { episode: it.episode + i as i64, episode_end: 0, title: title.clone(), ..query_for(it) };
+            providers::for_each_subtitle(&q, language, video, &|s| job.say(s), 2, &std::collections::HashSet::new(), |f| {
+                if is_a_part(&f.text, length, n as i64) {
+                    list.push(Part { text: f.text, provider: f.provider });
+                }
+                list.len() < 2 && !job.cancelled()
+            });
+        }
+        if job.cancelled() {
+            return Err("cancelled".into());
+        }
+        if list.is_empty() {
+            return Err(format!("This file holds {n} episodes, and no subtitle was found for episode {}: nothing to join", it.episode + i as i64));
+        }
+        lists.push(list);
+    }
+    // the first choice for every episode, then the second choice for one of them at a time
+    let mut choices: Vec<Vec<usize>> = vec![vec![0; n]];
+    for i in (0..n).filter(|&i| lists[i].len() > 1) {
+        let mut c = vec![0; n];
+        c[i] = 1;
+        choices.push(c);
+    }
+    let sub = paths::file("work").join(&job.id).join(format!("{}.{language}.srt", library::stem_of(video)));
+    let mut best: Option<Kept> = None;
+    for (k, c) in choices.iter().take(TRIES).enumerate() {
+        let parts: Vec<&Part> = c.iter().enumerate().map(|(i, &x)| &lists[i][x]).collect();
+        let text = join_texts(&parts.iter().map(|p| p.text.as_str()).collect::<Vec<_>>(), length);
+        // the same text twice: a site filed one episode under both numbers
+        let twice = (1..n).any(|i| (0..i).any(|j| same_words(&parts[i].text, &parts[j].text)));
+        if twice || not.map(|x| same_words(x, &text)).unwrap_or(false) {
+            continue;
+        }
+        std::fs::write(&sub, &text).map_err(|e| format!("Couldn't write to the work folder ({e})"))?;
+        job.say(format!("Joined the subtitles of episodes {} to {} ({}/{})", it.episode, it.episode_end, k + 1, choices.len().min(TRIES)));
+        let lo = 60.0 + k as f64 * 12.0;
+        let (ok, info) = sync_file(job, it, video, &sub, lo, lo + 12.0, deep);
+        if job.cancelled() {
+            return Err("cancelled".into());
+        }
+        let after = job.noted("_last_after").as_f64();
+        let v = verdict(ok, &job.noted("_verdict"), after);
+        if v <= Verdict::Wrong {
+            job.say("Joined like this, they don't fit this video");
+            continue;
+        }
+        let (mut good, mut score, mut info) = (v == Verdict::Good, after.unwrap_or(0.0), info);
+        // one right half can carry a wrong one: every episode has to fit by itself
+        let mut wrong = false;
+        let now = std::fs::read(&sub).map(|b| parse_text(&providers::to_utf8(&b)).spans()).unwrap_or_default();
+        for (i, p) in parts.iter().enumerate() {
+            let (from, to) = (length * i as f64 / n as f64, length * (i + 1) as f64 / n as f64);
+            let mine: Vec<(i64, i64)> = now.iter().copied().filter(|s| s.0 as f64 >= from && (s.0 as f64) < to).collect();
+            let clear = sync::clarity(job, video, &mine).unwrap_or(0.0);
+            let said = if clear >= sync::CLEAR { None } else { crate::deep::share_said(job, video, &parse_text(&p.text), from / 1000.0 - 90.0, to / 1000.0 + 90.0) };
+            let e = it.episode + i as i64;
+            match said {
+                _ if clear >= sync::CLEAR => job.say(format!("Episode {e} fits by itself")),
+                Some(s) if s * 100.0 >= crate::deep::SURE_COVERAGE => job.say(format!("Episode {e} fits by itself: {:.0}% of its lines are said there", s * 100.0)),
+                Some(s) if s < crate::wordalign::MIN_COVERAGE => {
+                    job.say(format!("The part for episode {e} is for something else: only {:.0}% of its lines are said there", s * 100.0));
+                    wrong = true;
+                }
+                None if clear < 3.0 => {
+                    job.say(format!("The part for episode {e} doesn't fit there"));
+                    wrong = true;
+                }
+                _ => {
+                    job.say(format!("The part for episode {e} isn't certain"));
+                    if good {
+                        info += &format!(" ⚠ but the part for episode {e} isn't certain — check it");
+                    }
+                    good = false;
+                    score = score.min(sync::LOW_MATCH - 1.0);
+                }
+            }
+        }
+        if job.cancelled() {
+            return Err("cancelled".into());
+        }
+        if wrong {
+            continue;
+        }
+        if best.as_ref().map(|b| good || score > b.score).unwrap_or(true) {
+            let r = HISTORY.find(video, &it.id);
+            best = Some(Kept {
+                text: std::fs::read(&sub).map(|b| providers::to_utf8(&b)).unwrap_or_default(), provider: parts[0].provider,
+                info: format!("joined from the subtitles of episodes {} to {}; {}", it.episode, it.episode_end, info.replace(" — it was made for a different cut", "")), good, score,
+                original: r.as_ref().map(|r| r.original.clone()).unwrap_or_default(), record: r,
+            });
+        }
+        if good {
+            break;
+        }
+    }
+    best.ok_or_else(|| format!("This file holds {n} episodes. Subtitles for each were found, but joined they don't fit this video"))
 }
 
 /// `not`: a subtitle that isn't wanted; what is found takes its place.
@@ -1611,6 +1796,20 @@ mod tests {
         assert_eq!(verdict(true, &Value::Null, Some(51.0)), Uncertain);
         assert_eq!(verdict(true, &Value::Null, Some(4.0)), Wrong);
         assert_eq!(verdict(true, &Value::Null, None), Uncertain);
+    }
+
+    #[test]
+    fn two_subtitles_become_one() {
+        let one = |n: i64| (0..n).map(|i| format!("{}\n{} --> {}\nLine {i}\n\n", i + 1, crate::subs::fmt_srt(5_000 + i * 6_000), crate::subs::fmt_srt(7_000 + i * 6_000))).collect::<String>();
+        let (a, b) = (one(100), one(100)); // ten minutes each, for a video of 22
+        let len = 22.0 * 60_000.0;
+        assert!(is_a_part(&a, len, 2) && !is_a_part(&one(210), len, 2));
+        let j = parse_text(&join_texts(&[&a, &b], len));
+        assert_eq!(j.cues.len(), 200);
+        assert_eq!((j.cues[100].start, j.cues[100].text.as_str()), (5_000 + 11 * 60_000, "Line 0"));
+        assert_eq!(part_titles("x/Ed, Edd n Eddy - S03E17-E18 - Rock-a-Bye Ed + O-Ed Eleven WEBDL-1080p.mkv", 2), ["Rock-a-Bye Ed", "O-Ed Eleven"]);
+        assert_eq!(providers::episodes_in_name("The Show - S01E46-E48 - A + B + C HDTV-720p.mp4"), Some((1, 46, 48)));
+        assert_eq!(providers::episodes_in_name("The Show - S01E46 - A WEBDL-1080p.mkv"), None);
     }
 
     #[test]

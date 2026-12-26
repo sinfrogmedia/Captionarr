@@ -24,6 +24,7 @@ mod probe;
 mod providers;
 mod setup;
 mod stats;
+mod newcomers;
 mod strip;
 mod subs;
 mod sync;
@@ -150,6 +151,7 @@ fn start_background_work() {
     });
     jobs::JOBS.start_worker();
     autofind::start();
+    newcomers::start();
     library::LIBRARY.refresh_async();
     std::thread::spawn(|| loop {
         // re-read the library every 6 hours so new movies and episodes show up

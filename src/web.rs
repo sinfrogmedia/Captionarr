@@ -407,6 +407,7 @@ fn status_now() -> Value {
         "sources": providers::enabled_names(),
         "unmapped": unmapped,
         "away": away,
+        "new_videos": crate::newcomers::status(),
         "needs_key": config::get("jellyfin_api_key").trim().is_empty(),
         "per_library": per_library,
         "probe": PROBES.state(),
@@ -720,6 +721,14 @@ fn need(it: &crate::library::Item) -> Need {
         'o' if it.subs.iter().any(|s| crate::jobs::tosrt::wanted(std::path::Path::new(s))) => Need::Job("convert"),
         'o' => Need::Fine,
         _ => Need::Job("auto"),
+    }
+}
+
+/// The job "Fix subtitles" would start for a video, if any.
+pub fn job_needed(it: &crate::library::Item) -> Option<&'static str> {
+    match need(it) {
+        Need::Job(m) => Some(m),
+        _ => None,
     }
 }
 

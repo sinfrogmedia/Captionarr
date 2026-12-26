@@ -334,6 +334,8 @@ pub struct Item {
     pub missing_on_disk: bool,
     pub season: i64,
     pub episode: i64,
+    /// the last episode in a file that holds several, else 0
+    pub episode_end: i64,
     pub series_id: String,
     pub series_title: String,
     pub synced: Option<Value>,
@@ -355,6 +357,9 @@ impl Item {
         if self.kind == "episode" {
             v["season"] = json!(self.season);
             v["episode"] = json!(self.episode);
+            if self.episode_end > 0 {
+                v["episode_end"] = json!(self.episode_end);
+            }
         } else {
             v["season"] = Value::Null;
             v["episode"] = Value::Null;
@@ -556,6 +561,9 @@ impl Library {
             let mut e = make_item(it, "episode", &mut unmapped);
             e.season = it["ParentIndexNumber"].as_i64().unwrap_or(0);
             e.episode = it["IndexNumber"].as_i64().unwrap_or(0);
+            // Jellyfin says so, or else the file's name does ("S01E05-E06")
+            let named = || crate::providers::episodes_in_name(e.jf_path.rsplit(['/', '\\']).next().unwrap_or("")).filter(|(s, a, _)| *s == e.season && *a == e.episode).map(|x| x.2);
+            e.episode_end = it["IndexNumberEnd"].as_i64().or_else(named).filter(|n| *n > e.episode && *n < e.episode + 12 && e.episode > 0).unwrap_or(0);
             e.series_id = s(&it["SeriesId"]);
             e.series_title = s(&it["SeriesName"]);
             if let Some(sr) = series.get_mut(&e.series_id) {
@@ -643,6 +651,12 @@ impl Library {
 
     pub fn series_of(&self, ep: &Item) -> Option<Series> {
         self.data.lock().series.get(&ep.series_id).cloned()
+    }
+
+    /// The ids of every movie and episode.
+    pub fn all_ids(&self) -> Vec<String> {
+        let d = self.data.lock();
+        d.movies.keys().chain(d.episodes.keys()).cloned().collect()
     }
 
     /// Series ids expand to their episodes; duplicates removed, order kept.
