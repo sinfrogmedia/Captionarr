@@ -286,6 +286,12 @@ pub fn run(job: &Job, it: &Item, video: &str, language: &str) -> (bool, String) 
                 .unwrap_or(false);
             if ok && std::fs::metadata(&tmp).map(|m| m.len() > 0).unwrap_or(false) {
                 let (cues, sdh_score) = sdh_profile(&tmp);
+                // one without a language is only taken for yours when its words are
+                if s.lang == "und" && !in_language(&std::fs::read(&tmp).map(|b| crate::providers::to_utf8(&b)).unwrap_or_default(), language) {
+                    job.say(format!("Track {} has no language on it, and its words aren't in yours", s.index));
+                    cleanup(&tmp);
+                    continue;
+                }
                 usable.push(Track { s: s.clone(), tmp, cues, sdh_score });
             } else {
                 cleanup(&tmp);
@@ -738,6 +744,64 @@ fn plan_for(audio: &[crate::probe::AudioStream], subs: &[SubStream], want: &Lang
     p
 }
 
+/// Which text subtitles that go might be the only ones in the user's language, best guess first: tagged ones before
+/// those without a language. Empty when one in that language stays inside.
+fn last_ones<'a>(subs: &'a [SubStream], out: &[i64], language: &str) -> Vec<&'a SubStream> {
+    let mine = |s: &SubStream| s.lang != "und" && lang_matches(&s.lang, language);
+    let whole = |s: &&SubStream| s.kind == "text" && !s.commentary && !s.forced;
+    if subs.iter().filter(whole).any(|s| mine(s) && !out.contains(&s.index)) {
+        return vec![];
+    }
+    let mut v: Vec<&SubStream> = subs.iter().filter(whole).filter(|s| out.contains(&s.index) && (mine(s) || s.lang == "und")).collect();
+    v.sort_by_key(|s| (!mine(s), s.sdh));
+    v
+}
+
+/// Is a subtitle without a language in the user's? Only English can be told from its words.
+fn in_language(text: &str, language: &str) -> bool {
+    if lang_key(language) == "en" { crate::providers::names::looks_english(text) } else { !crate::providers::names::surely_english(text) }
+}
+
+/// Before subtitles are taken out with their language: if that would leave the video without any in the user's
+/// language, the best of them is saved next to it. Ok(Some(name)): saved. Err: it couldn't be, so nothing may go.
+fn keep_last_one(job: &Job, it: &Item, video: &str, language: &str, subs: &[SubStream], out: &[i64], minutes: f64) -> Result<Option<String>, String> {
+    if !config::flag("extract_builtin") || !subtitle_files(video, language, None).is_empty() {
+        return Ok(None);
+    }
+    let vp = Path::new(video);
+    let folder = vp.parent().unwrap_or(Path::new("."));
+    for s in last_ones(subs, out, language).into_iter().take(12) {
+        let is_ass = s.codec == "ass" || s.codec == "ssa";
+        let ext = if is_ass { "ass" } else { "srt" };
+        let tmp = job.tmp(folder, &format!("{}.{ext}", s.index));
+        let ok = tools::status(tools::command(tools::ffmpeg())
+            .args(["-nostdin", "-v", "error", "-y", "-i", video, "-map", &format!("0:{}", s.index), "-c:s", ext]).arg(&tmp))
+            .map(|st| st.success()).unwrap_or(false);
+        if job.cancelled() || !ok {
+            cleanup(&tmp);
+            return Err(if job.cancelled() { "Cancelled".into() } else { format!("A subtitle inside (track {}) couldn't be read, so it can't be saved first — the video was left unchanged", s.index) });
+        }
+        let (cues, _) = sdh_profile(&tmp);
+        let text = std::fs::read(&tmp).map(|b| crate::providers::to_utf8(&b)).unwrap_or_default();
+        if pictures::is_thin(cues, minutes) || !in_language(&text, language) {
+            job.say(format!("The {} subtitle (track {}, {cues} lines) isn't a whole one in your language, so it isn't saved", name_of(&s.lang), s.index));
+            cleanup(&tmp);
+            continue;
+        }
+        let name = vp.with_extension(format!("{language}{}.{ext}", if s.sdh { ".sdh" } else { "" }));
+        swap(&tmp, &name).map_err(|e| format!("Couldn't save {} ({e}) — the video was left unchanged", name.display()))?;
+        let n = name.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+        crate::history::HISTORY.made(&name, "builtin");
+        let n = if crate::jobs::tosrt::wanted(&name) {
+            let before = std::fs::read(&name).unwrap_or_default();
+            crate::jobs::tosrt::convert_file(job, it, video, &name, &before).unwrap_or(n)
+        } else { n };
+        job.say(format!("The {} subtitle is the only one you have, so it was saved first: {n}", name_of(&s.lang)));
+        return Ok(Some(n));
+    }
+    Ok(None)
+}
+
 /// "Languages": take some languages out of a video, sound and subtitles, and choose which sound plays first.
 pub fn languages(job: &Job, it: &Item, video: &str, language: &str, want: &Languages) -> (bool, String) {
     job.set(Some("Checking"), Some(2.0), Some("Reading the file's tracks…".into()));
@@ -763,6 +827,10 @@ pub fn languages(job: &Job, it: &Item, video: &str, language: &str, want: &Langu
     if let Err(why) = can_rewrite(vp, size) {
         return (false, why);
     }
+    let saved = match keep_last_one(job, it, video, language, &subtitle_streams(&info), &p.out, av_duration(&info) / 60.0) {
+        Ok(n) => n,
+        Err(why) => return (false, why),
+    };
     let want = Want::new(&info, &p.out, p.first, 0.15);
     job.say(if p.gone.is_empty() { "Writing a new copy with another sound first (nothing else changes)…".to_string() }
             else { format!("Writing a new copy without: {} (picture and the rest untouched)…", p.gone.join(", ")) });
@@ -773,7 +841,8 @@ pub fn languages(job: &Job, it: &Item, video: &str, language: &str, want: &Langu
     let left = crate::library::sound_languages(&crate::probe::audio_streams(&want.info(&info)));
     let left = left.iter().map(|l| if l.is_empty() { "unlabelled".to_string() } else { lang_name(l) }).collect::<Vec<_>>().join(", ");
     let took = if p.gone.is_empty() { "the first sound was changed".to_string() } else { format!("took out {}", p.gone.join(", ")) };
-    (true, format!("Languages changed: {took}; sound left: {left} ({:.2} GB → {:.2} GB)", size as f64 / 1e9, new_size as f64 / 1e9))
+    let kept = saved.map(|_| " · its only subtitle in your language was saved next to it first").unwrap_or_default();
+    (true, format!("Languages changed: {took}; sound left: {left} ({:.2} GB → {:.2} GB){kept}", size as f64 / 1e9, new_size as f64 / 1e9))
 }
 
 /// Make sure a text subtitle that says the same as picture track `p` is next to the video. Ok = the track may go.
@@ -830,6 +899,19 @@ fn stand_in(job: &Job, it: &Item, video: &str, language: &str, p: &SubStream, sa
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_last_subtitle_in_your_language_is_kept() {
+        let s = |i: i64, lang: &str, forced: bool, sdh: bool| SubStream { index: i, codec: "subrip".into(), kind: "text".into(), lang: lang.into(), title: String::new(), forced, sdh, commentary: false };
+        let ids = |v: &[SubStream], out: &[i64]| last_ones(v, out, "en").iter().map(|s| s.index).collect::<Vec<_>>();
+        assert_eq!(ids(&[s(1, "und", false, false)], &[1]), vec![1]); // the only one, without a language
+        assert_eq!(ids(&[s(1, "eng", false, false), s(2, "und", false, false)], &[2]), Vec::<i64>::new()); // English stays inside
+        assert_eq!(ids(&[s(1, "eng", true, false), s(2, "und", false, false), s(3, "swe", false, false)], &[2, 3]), vec![2]); // a forced one isn't enough
+        assert_eq!(ids(&[s(1, "und", false, false), s(2, "eng", false, true), s(3, "eng", false, false)], &[1, 2, 3]), vec![3, 2, 1]);
+        let en = "You know what this is? It is not what they said to you, and we have to be right here for the show.\n".repeat(20);
+        let sv = "Det här är inte vad de sade till dig, och vi måste vara här när det börjar klockan åtta ikväll.\n".repeat(20);
+        assert!(in_language(&en, "en") && !in_language(&sv, "en") && in_language(&sv, "sv") && !in_language(&en, "sv"));
+    }
 
     #[test]
     fn says_where_a_video_is_damaged() {

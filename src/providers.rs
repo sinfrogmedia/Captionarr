@@ -12,7 +12,7 @@ use crate::config;
 use crate::library::lang3;
 use crate::stats::STATS;
 
-mod names;
+pub(crate) mod names;
 use names::{ArchiveFile, Listed, Wanted};
 
 const UA: &str = concat!("Captionarr v", env!("CARGO_PKG_VERSION"));
