@@ -146,7 +146,9 @@ fn classify(status: &str, msg: &str, warn: bool, verdict: Option<State>) -> (Sta
     if has("not synced)") {
         return (if state == State::Good { State::Neutral } else { state }, "Downloaded, not synced");
     }
-    let label = if unchanged {
+    let label = if has("the video has the wrong name") {
+        "Right subtitle, but the video has the wrong name"
+    } else if unchanged {
         if state == State::Good { "Already in sync" } else { "Left as is" }
     } else if low.starts_with("downloaded + synced") {
         if look { "Downloaded — check the timing" } else { "Downloaded and synced" }

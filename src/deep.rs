@@ -108,14 +108,26 @@ fn threads() -> usize {
     config::get("whisper_threads").trim().parse::<usize>().unwrap_or(2).clamp(1, (n / 2).max(1))
 }
 
-/// Words spoken in the video with their times (seconds), cached per file.
-pub fn transcript(job: &Job, video: &str, lo: f64, hi: f64) -> Result<Vec<(String, f64, f64)>> {
-    let model = model_name();
-    let lang = config::language();
-    let meta = std::fs::metadata(video)?;
+/// What a saved transcript has to say it is for (this very file, model and language), and where it is kept.
+fn record(video: &str) -> Result<(String, std::path::PathBuf)> {
+    let (model, lang, meta) = (model_name(), config::language(), std::fs::metadata(video)?);
     let mtime = meta.modified()?.duration_since(std::time::UNIX_EPOCH)?.as_secs();
     let key = format!("{}:{mtime}:{model}:{lang}{}", meta.len(), if lang == "en" { "" } else { ":2" }); // 2: with accents
-    let file = paths::sub("transcripts").join(format!("{}.json", crate::auth::hex(&crate::web::sha1_bytes(video.as_bytes()))));
+    Ok((key, paths::sub("transcripts").join(format!("{}.json", crate::auth::hex(&crate::web::sha1_bytes(video.as_bytes()))))))
+}
+
+/// What is said in a video, if it was listened to before.
+pub fn heard(video: &str) -> Option<Vec<(String, f64, f64)>> {
+    let (key, file) = record(video).ok()?;
+    let v: Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+    let words = drop_loops(parse_words(&v["words"])).0;
+    (v["key"] == key.as_str() && real_words(&words) >= 50).then_some(words)
+}
+
+/// Words spoken in the video with their times (seconds), cached per file.
+pub fn transcript(job: &Job, video: &str, lo: f64, hi: f64) -> Result<Vec<(String, f64, f64)>> {
+    let (model, lang) = (model_name(), config::language());
+    let (key, file) = record(video)?;
     if let Ok(b) = std::fs::read(&file) {
         if let Ok(v) = serde_json::from_slice::<Value>(&b) {
             let saved = parse_words(&v["words"]);

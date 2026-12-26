@@ -789,6 +789,20 @@ impl Jobs {
         }
     }
 
+    /// A subtitle came in that isn't what is said in `it`: is it what is said in another episode of the show, one that
+    /// found nothing? Then that one gets another turn.
+    fn look_again(&self, it: &Item) {
+        let failed: Vec<(String, String)> = self.inner.lock().jobs.iter()
+            .filter(|j| j["status"] == "failed" && j["series_id"] == it.series_id.as_str() && j["item_id"] != it.id.as_str() && matches!(j["mode"].as_str(), Some("auto" | "deep")))
+            .filter_map(|j| Some((j["id"].as_str()?.to_string(), j["item_id"].as_str()?.to_string()))).collect();
+        for (id, item) in failed {
+            let fits = LIBRARY.get(&item).and_then(|o| crate::mixed::find(&o, o.path.as_deref()?)).is_some();
+            if fits && self.again(|| self.retry(Some(&id))) > 0 {
+                tracing::info!("another episode's subtitle is what is said in {item}: trying it");
+            }
+        }
+    }
+
     /// Items that are waiting or running (one look for many items; is_busy is for a single one).
     pub fn busy_items(&self) -> std::collections::HashSet<String> {
         self.inner.lock().jobs.iter().filter(|j| active(j)).filter_map(|j| j["item_id"].as_str().map(String::from)).collect()
@@ -1450,6 +1464,11 @@ fn rejected(video: &str) -> std::collections::HashSet<String> {
     rejected_file().remove(&crate::history::path_key(video)).map(|r| r.keys.into_iter().collect()).unwrap_or_default()
 }
 
+/// The one that was tried first of those that didn't fit.
+fn first_rejected(video: &str) -> Option<String> {
+    rejected_file().remove(&crate::history::path_key(video)).and_then(|r| r.keys.into_iter().next())
+}
+
 fn reject(video: &str, keys: &[String]) {
     if keys.is_empty() {
         return;
@@ -1458,7 +1477,8 @@ fn reject(video: &str, keys: &[String]) {
     let r = m.entry(crate::history::path_key(video)).or_default();
     r.version = env!("CARGO_PKG_VERSION").into();
     r.at = chrono::Utc::now().timestamp();
-    r.keys.extend(keys.iter().cloned());
+    let new: Vec<String> = keys.iter().filter(|k| !r.keys.contains(k)).cloned().collect();
+    r.keys.extend(new);
     let _ = write_safely(&paths::file("rejected.json"), &serde_json::to_vec(&m).unwrap_or_default());
 }
 
@@ -1580,7 +1600,28 @@ fn download_best(job: &Job, it: &Item, video: &str, language: &str, deep: bool, 
     if double {
         job.say(format!("This file holds episodes {} to {}", it.episode, it.episode_end));
     }
-    let o = providers::for_each_subtitle(&query_for(it), language, video, &|s| job.say(s), if double { 2 } else { TRIES }, &rejected(video), |f| {
+    if let (None, None, Some(k)) = (pics, not, misnamed(job, it, video, language, &work)) {
+        let _ = std::fs::remove_dir_all(&work);
+        if !crate::mixed::has(it) {
+            // the one under this name belongs to another file, which is most likely waiting for it
+            job.say("Getting the subtitle that goes with this name too: another episode of the show may need it");
+            providers::for_each_subtitle(&query_for(it), language, video, &|s| job.say(s), 1, &Default::default(), |f| {
+                crate::mixed::keep(it, f.provider, &f.text);
+                false
+            });
+            JOBS.look_again(it);
+        }
+        return Ok(k);
+    }
+    let mut skip = rejected(video);
+    if !crate::mixed::has(it) {
+        // what was wrong here may be right for another episode: get one of them again, to compare
+        if let Some(k) = first_rejected(video) {
+            skip.remove(&k);
+        }
+    }
+    let mut spares = vec![];
+    let o = providers::for_each_subtitle(&query_for(it), language, video, &|s| job.say(s), if double { 2 } else { TRIES }, &skip, |f| {
         if job.cancelled() {
             return false;
         }
@@ -1627,6 +1668,7 @@ fn download_best(job: &Job, it: &Item, video: &str, language: &str, deep: bool, 
             Verdict::Wrong => {
                 job.say(format!("That subtitle doesn't fit this video — not used {more}"));
                 bad.push(f.key);
+                spares.push((f.provider, f.text));
             }
             Verdict::Failed => {
                 job.say(format!("That one couldn't be checked: {info} {more}"));
@@ -1661,6 +1703,15 @@ fn download_best(job: &Job, it: &Item, video: &str, language: &str, deep: bool, 
             }
         }
     }
+    if best.is_none() && pics.is_none() && !job.cancelled() {
+        spares.iter().for_each(|(p, t)| crate::mixed::keep(it, p, t));
+        if !spares.is_empty() {
+            JOBS.look_again(it);
+        }
+        if not.is_none() {
+            best = misnamed(job, it, video, language, &work);
+        }
+    }
     // what the tries wrote into the history was about files that never got next to the video
     HISTORY.put_back(video, &it.id, record);
     reject(video, &bad);
@@ -1676,6 +1727,30 @@ fn download_best(job: &Job, it: &Item, video: &str, language: &str, deep: bool, 
         _ => Err(format!("Tried {tries} subtitle{} — none fit this video{}", if tries == 1 { "" } else { "s" },
                          if o.unavailable.is_empty() { String::new() } else { format!(" (not all sources could be asked: {})", o.unavailable.join("; ")) })),
     }
+}
+
+/// The file of another episode under this one's name: the subtitle that says what is said in it, synced.
+fn misnamed(job: &Job, it: &Item, video: &str, language: &str, work: &Path) -> Option<Kept> {
+    let (s, share) = crate::mixed::find(it, video)?;
+    job.say(format!("What is said in this video isn't this episode, but season {} episode {}{}: {:.0}% of the lines of that subtitle are said here",
+                    s.season, s.episode, if s.title.is_empty() { String::new() } else { format!(" “{}”", s.title) }, share * 100.0));
+    let _ = std::fs::create_dir_all(work);
+    let ext = if s.text.trim_start().starts_with("[Script Info]") { "ass" } else { "srt" };
+    let sub = work.join(format!("{}.{language}.{ext}", library::stem_of(video)));
+    std::fs::write(&sub, s.text.replace("\r\n", "\n")).ok()?;
+    let record = HISTORY.find(video, &it.id);
+    let (ok, info) = sync_file(job, it, video, &sub, 60.0, 95.0, false);
+    let after = job.noted("_last_after").as_f64();
+    let good = !job.cancelled() && verdict(ok, &job.noted("_verdict"), after) == Verdict::Good;
+    let r = HISTORY.find(video, &it.id);
+    HISTORY.put_back(video, &it.id, record);
+    if !good {
+        return None;
+    }
+    let text = std::fs::read(&sub).map(|b| providers::to_utf8(&b)).ok()?;
+    let provider = providers::PROVIDERS.iter().map(|p| p.name()).find(|n| *n == s.provider).unwrap_or("another episode");
+    let original = r.as_ref().map(|r| r.original.clone()).unwrap_or_default();
+    Some(Kept { text, provider, info: format!("{info} — {}", crate::mixed::note(&s)), good: true, score: after.unwrap_or(0.0), record: r, original })
 }
 
 /// A subtitle for one of the episodes in a file.

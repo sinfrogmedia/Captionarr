@@ -14,6 +14,7 @@ mod history;
 mod jellyfin;
 mod jobs;
 mod library;
+mod mixed;
 mod live;
 mod ocr;
 mod outcome;
