@@ -70,7 +70,10 @@ function drawQueue() {
   put($("#qFeet"), !wait ? foot(`${num(finished(c))} on the list`, "", sm("Clear…", "clear")) + (Q.total ? foot("Pick all of these", "", sm("Pick all", "all")) : "") : [(c.queued || 0) + (c.held || 0) > 0 && foot("Everything that waits", "", sm("Pick all", "all") + sm("Remove all", "cancel"))].filter(Boolean).join(""));
 }
 function drawStage() {
-  const st = $("#lStage"), r = S.jobs; if (!st || !r) return; const j = r.running, c = r.counts, live = LV.r, pics = live && (live.on || (j && LV.cur));
+  const st = $("#lStage"), r = S.jobs; if (!st || !r) return; const j = r.running, c = r.counts, live = LV.r;
+  // the last picture stays while its own video is finished; it says nothing about the next one
+  if (live && live.on) LV.job = j && j.id; else if (LV.cur && j && LV.job !== j.id) Object.assign(LV, {buf: [], past: [], cur: null});
+  const pics = live && (live.on || (j && LV.cur));
   $("#live").classList.toggle("idle", !j);
   const n = live && live.on && live.total ? `${esc(live.phase)}, ${num(live.done)} of ${num(live.total)}` : j ? `${esc(j.stage)}, ${j.progress || 0}%` : "";
   put($("#lHead"), `<strong>${j ? esc(longName(j.title)) : r.paused && c.queued ? "The queue is paused" : c.queued ? "Starting…" : "Nothing to do right now"}</strong><span>${n}</span>`);

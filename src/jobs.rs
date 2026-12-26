@@ -137,7 +137,8 @@ fn remove_tmp(t: &str) -> bool {
     }
     match std::fs::remove_file(p) {
         Ok(()) => true,
-        Err(e) => e.kind() == std::io::ErrorKind::NotFound && p.parent().map(|d| d.is_dir()).unwrap_or(true),
+        // (the app's own work folder comes and goes: what isn't in there any more is gone)
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound && (p.starts_with(paths::file("work")) || p.parent().map(|d| d.is_dir()).unwrap_or(true)),
     }
 }
 
@@ -1855,6 +1856,12 @@ fn download_and_sync(job: &Job, it: &Item, video: &str, language: &str, deep: bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_gone_work_folder_leaves_nothing_on_record() {
+        assert!(remove_tmp(&paths::file("work").join("none").join(".captionarr-tmp-x.srt").to_string_lossy()));
+        assert!(!remove_tmp("/no/such/drive/.captionarr-tmp-x.mkv"));
+    }
 
     #[test]
     fn tries_again_when_the_limit_is_over_but_not_for_ever() {
