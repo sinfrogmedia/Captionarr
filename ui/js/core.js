@@ -489,6 +489,8 @@ function nextPicture() {
 function nowState() {
   const r = S.jobs; if (!r) return null;
   const c = r.counts, left = c.queued || 0, j = r.running, more = left ? `${num(left)} more in the queue` : "The last one";
+  const h = !LV.on && j && j.heard && j.heard.total ? j.heard : null;
+  if (h) return {job: shortName(j.title), title: `Listening to ${shortName(j.title)}`, line: more, progress: Math.max(1, h.at / h.total * 100), stage: `Listening, ${heardAt(h)}`};
   if (j) return {job: shortName(j.title), title: `${LV.on ? "Reading" : j.stage || "Working on"} ${shortName(j.title)}`, line: more, live: LV.on && LV.cur, progress: j.progress || 0, stage: j.stage || "Working"};
   if (!left) return null;
   if (r.paused) return {title: "The queue is paused", line: `${num(left)} waiting`, stage: "Paused", paused: true};

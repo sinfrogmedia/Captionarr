@@ -39,9 +39,22 @@ fn run_whisper(job: &Job, cli: &Path, gpu: bool, model: &Path, wav: &Path, out_b
     if !gpu {
         cmd.arg("-ng"); // regular build: never touch the GPU
     }
-    let mut child = cmd.stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(|e| anyhow!("can't run whisper ({e})"))?;
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| anyhow!("can't run whisper ({e})"))?;
     let pid = child.id();
     tools::track(pid);
+    // it also writes down each word as it hears it: that is what the page shows meanwhile
+    let words = child.stdout.take().map(|out| {
+        let id = job.id.clone();
+        std::thread::spawn(move || {
+            let mut said = Said::default();
+            for line in BufReader::new(out).split(b'\n').map_while(|l| l.ok()) {
+                if let Some((at, word)) = spoken(&String::from_utf8_lossy(&line)) {
+                    said.hear(&word);
+                    crate::jobs::hear(&id, (start as f64 + at).min(total), total, &said.text());
+                }
+            }
+        })
+    });
     let (prio, _) = tools::child_info(&child);
     let mut errors: Vec<String> = vec![];
     let mut last_line = String::new();
@@ -51,7 +64,8 @@ fn run_whisper(job: &Job, cli: &Path, gpu: bool, model: &Path, wav: &Path, out_b
         for line in BufReader::new(err).split(b'\n').map_while(|l| l.ok()).map(|l| String::from_utf8_lossy(&l).trim_end().to_string()) {
             // "whisper_print_progress_callback: progress =  37%"
             if let Some(p) = line.split("progress =").nth(1).and_then(|s| s.trim().trim_end_matches('%').trim().parse::<f64>().ok()) {
-                let done = (start as f64 + p / 100.0 * CHUNK_SECS as f64).min(total) / total;
+                // (the last piece is shorter than the others)
+                let done = (start as f64 + p / 100.0 * (total - start as f64).clamp(0.0, CHUNK_SECS as f64)) / total;
                 job.progress(lo + (hi - lo) * done);
             } else if line.contains("ggml_vulkan: 0 =") && device.is_empty() {
                 // "ggml_vulkan: 0 = AMD Radeon RX 7600 (AMD proprietary driver) | uma: 0 | fp16: 1 ..."
@@ -65,8 +79,12 @@ fn run_whisper(job: &Job, cli: &Path, gpu: bool, model: &Path, wav: &Path, out_b
     }
     #[cfg(not(windows))]
     let (_, cpu_secs) = tools::child_info(&child);
-    let status = child.wait()?;
+    let status = child.wait();
     tools::untrack(pid);
+    if let Some(w) = words {
+        let _ = w.join();
+    }
+    let status = status?;
     // on Windows the exited process's total CPU time (all its threads) is still readable here
     #[cfg(windows)]
     let (_, cpu_secs) = tools::child_info(&child);
@@ -89,6 +107,58 @@ fn run_whisper(job: &Job, cli: &Path, gpu: bool, model: &Path, wav: &Path, out_b
         GPU_FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     Ok(serde_json::from_slice(&raw)?)
+}
+
+/// One word as whisper-cli prints it: "[00:00:11.260 --> 00:00:11.500]   Hello" gives (11.5, "Hello").
+fn spoken(line: &str) -> Option<(f64, String)> {
+    let (times, word) = line.trim_start().strip_prefix('[')?.split_once(']')?;
+    let at = times.split_once("-->")?.1.trim().split(':').try_fold(0.0, |t, p| p.parse::<f64>().ok().map(|p| t * 60.0 + p))?;
+    let word = word.trim();
+    (!word.is_empty()).then(|| (at, word.to_string()))
+}
+
+/// The sentence being said, for the page. Sounds ("[Music]", "(gunshot)") aren't speech and wipe it.
+#[derive(Default)]
+struct Said {
+    words: std::collections::VecDeque<String>,
+    in_tag: u8,
+}
+
+impl Said {
+    fn hear(&mut self, word: &str) {
+        let (opens, closes) = (word.contains(['[', '(']), word.contains([']', ')']));
+        if self.in_tag > 0 || opens || word.starts_with('*') || word.ends_with('*') || word.contains('♪') {
+            // (a bracket that is never closed must not swallow the rest)
+            self.in_tag = if closes || self.in_tag >= 12 { 0 } else if opens { 1 } else if self.in_tag > 0 { self.in_tag + 1 } else { 0 };
+            self.words.clear();
+            return;
+        }
+        self.words.push_back(word.to_string());
+        if self.words.len() > 16 {
+            self.words.pop_front();
+        }
+    }
+
+    /// From the start of the last sentence, or of the one before when that one has only just begun.
+    fn text(&self) -> String {
+        let n = self.words.len();
+        let from = (1..n.saturating_sub(3)).rev().find(|&i| self.words[i - 1].ends_with(['.', '?', '!', '"'])).unwrap_or(0);
+        self.words.iter().skip(from).cloned().collect::<Vec<_>>().join(" ")
+    }
+}
+
+/// While this lives, the page shows how far the listening is; gone again however it ends.
+struct Hearing<'a>(&'a Job);
+impl<'a> Hearing<'a> {
+    fn new(job: &'a Job, total: f64) -> Self {
+        crate::jobs::hear(&job.id, 0.0, total, "");
+        Hearing(job)
+    }
+}
+impl Drop for Hearing<'_> {
+    fn drop(&mut self) {
+        self.0.note("heard", Value::Null);
+    }
 }
 
 fn model_name() -> String {
@@ -146,6 +216,7 @@ pub fn transcript(job: &Job, video: &str, lo: f64, hi: f64) -> Result<Vec<(Strin
     let total = engine::duration(video).filter(|t| *t >= 1.0).ok_or_else(|| anyhow!("couldn't read the video's length"))?;
     let t = threads();
     job.set(Some("Listening"), Some(lo), Some(format!("Listening to the dialogue (speech-to-text, lowest priority, {t} CPU threads)…")));
+    let _hearing = Hearing::new(job, total);
     let t0 = Instant::now();
     let pick = engine::pick_audio(video, &lang, engine::Purpose::Words);
     let center = pick.center();
@@ -477,5 +548,24 @@ mod loop_tests {
         let text: Vec<&str> = out.iter().map(|x| x.0.as_str()).collect();
         assert_eq!(dropped, 148 * 7);
         assert_eq!(text.join(" "), "all right bye guys let me see what i can do let me see what i can do hey hey you know what today is");
+    }
+
+    #[test]
+    fn the_words_it_hears() {
+        use super::{spoken, Said};
+        assert_eq!(spoken("[00:00:11.260 --> 00:01:11.500]   Hello"), Some((71.5, "Hello".into())));
+        assert_eq!(spoken("[00:00:11.260 --> 00:01:11.500]   "), None);
+        assert_eq!(spoken("whisper_init: [x] y"), None);
+        let say = |t: &str| {
+            let mut s = Said::default();
+            t.split(' ').for_each(|w| s.hear(w));
+            s.text()
+        };
+        assert_eq!(say("Good morning, USA. I got a feeling"), "I got a feeling");
+        assert_eq!(say("Good morning, USA. I got a"), "Good morning, USA. I got a");
+        assert_eq!(say("Hello there [Music playing] now this is it"), "now this is it");
+        assert_eq!(say("Hello there *sigh*"), "");
+        assert_eq!(say(&vec!["la"; 40].join(" ")).split(' ').count(), 16);
+        assert_eq!(say(""), "");
     }
 }

@@ -313,7 +313,7 @@ input[type=checkbox]:disabled{opacity:.5}
 .q2{display:grid;grid-template-columns:minmax(0,1fr) 400px;gap:48px;padding:16px var(--pad) 80px;align-items:start}
 .lstage{position:relative;background:#000;border-radius:6px 6px 0 0;height:clamp(240px,46vh,440px);display:flex;flex-direction:column}
 .lstage .head{display:flex;justify-content:space-between;gap:14px;padding:18px 24px 0;color:var(--mu)}
-.lstage .head strong{color:var(--cream);font-size:17px}
+.lstage .head strong{color:var(--cream);font-size:17px}.lstage .head span{white-space:nowrap}
 .lstage .mid{flex:1;min-height:0;display:flex;align-items:center;justify-content:center;padding:10px 24px;overflow:hidden;text-align:center;color:var(--soft);font-size:20px}
 .lstage .foot{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:0 24px 16px;color:var(--mu);font-size:15px}
 .lstage .foot .b{color:var(--cream)}
@@ -327,6 +327,8 @@ input[type=checkbox]:disabled{opacity:.5}
 .lread .said{font-size:clamp(22px,2.5vw,38px)}
 .lread .said span{opacity:0;animation:fi .2s ease-out forwards}
 @keyframes fi{to{opacity:1}}
+.hears{color:var(--ye);font-weight:650;font-size:clamp(21px,2.1vw,34px);line-height:1.3;max-width:26em;text-wrap:balance}
+#lBar{transition:width 1.2s linear}
 .lread .log{width:100%;font-size:15px;color:var(--soft);line-height:1.5}
 .past{padding:22px 24px;display:flex;flex-direction:column;gap:9px;font-size:18px}
 .past li{display:flex;gap:22px}.past li span:first-child{width:62px;color:var(--mu);font-variant-numeric:tabular-nums}

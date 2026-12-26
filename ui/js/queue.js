@@ -69,20 +69,22 @@ function drawQueue() {
   const foot = (t, s, b) => `<div><span><strong>${t}</strong><small>${s}</small></span>${b}</div>`, sm = (t, a) => `<button class="b sm" data-a="${a}">${t}</button>`;
   put($("#qFeet"), !wait ? foot(`${num(finished(c))} on the list`, "", sm("Clear…", "clear")) + (Q.total ? foot("Pick all of these", "", sm("Pick all", "all")) : "") : [(c.queued || 0) + (c.held || 0) > 0 && foot("Everything that waits", "", sm("Pick all", "all") + sm("Remove all", "cancel"))].filter(Boolean).join(""));
 }
+const heardAt = h => { const all = Math.max(1, Math.ceil(h.total / 60)); return `minute ${Math.min(all, Math.floor(h.at / 60) + 1)} of ${all}`; };
 function drawStage() {
   const st = $("#lStage"), r = S.jobs; if (!st || !r) return; const j = r.running, c = r.counts, live = LV.r;
   // the last picture stays while its own video is finished; it says nothing about the next one
   if (live && live.on) LV.job = j && j.id; else if (LV.cur && j && LV.job !== j.id) Object.assign(LV, {buf: [], past: [], cur: null});
   const pics = live && (live.on || (j && LV.cur));
   $("#live").classList.toggle("idle", !j);
-  const n = live && live.on && live.total ? `${esc(live.phase)}, ${num(live.done)} of ${num(live.total)}` : j ? `${esc(j.stage)}, ${j.progress || 0}%` : "";
+  const h = !(live && live.on) && j && j.heard && j.heard.total ? j.heard : null;   // listening: how far, and what is said there
+  const n = h ? `Listening, ${heardAt(h)}` : live && live.on && live.total ? `${esc(live.phase)}, ${num(live.done)} of ${num(live.total)}` : j ? `${esc(j.stage)}, ${j.progress || 0}%` : "";
   put($("#lHead"), `<strong>${j ? esc(longName(j.title)) : r.paused && c.queued ? "The queue is paused" : c.queued ? "Starting…" : "Nothing to do right now"}</strong><span>${n}</span>`);
-  const pc = live && live.on && live.total ? live.done / live.total * 100 : j ? j.progress || 0 : 0; $("#lBar").style.width = (j ? Math.max(1, pc) : 0) + "%";
-  put($("#lFoot"), j ? `<span>${pics && LV.cur ? `From the disc, at ${clock(LV.cur.start)}` : esc(MODE[j.mode] || j.mode)}</span><span class="row" style="gap:10px"><button class="b sm" data-a="full">Full screen</button><button class="b sm" data-a="stop">Stop this one</button></span>` : "");
-  if (!pics) {
+  const pc = h ? h.at / h.total * 100 : live && live.on && live.total ? live.done / live.total * 100 : j ? j.progress || 0 : 0; $("#lBar").style.width = (j ? Math.max(1, pc) : 0) + "%";
+  put($("#lFoot"), j ? `<span>${h && h.at ? "What it hears" : pics && LV.cur ? `From the disc, at ${clock(LV.cur.start)}` : esc(MODE[j.mode] || j.mode)}</span><span class="row" style="gap:10px"><button class="b sm" data-a="full">Full screen</button><button class="b sm" data-a="stop">Stop this one</button></span>` : "");
+  if (!pics || h) {
     Q.shown = null; const t = r.tally || {parts: []};
-    put($("#lMid"), j ? `<span>${esc((j.log || []).slice(-1)[0] || j.message || "Getting started…")}</span>` : t.parts.length ? `<span>${t.show ? esc(t.show) + ": " : "Last time: "}${t.parts.map(p => `${num(p.n)} ${esc(p.text)}`).join(", ")}</span>` : `<span class="mu">Work shows up here as it happens.</span>`);
-    put($("#lRead"), j ? `<div class="log">${(j.log || []).slice(-5, -1).map(esc).join("<br>") || esc(MODE[j.mode] || "")}</div>` : `<span class="mu" style="color:#bcad9b">${t.parts.some(p => p.state === "look") ? `<a href="#/list">See what needs a look</a>` : ""}</span>`);
+    put($("#lMid"), h && h.text ? `<span class="hears">${esc(h.text)}</span>` : h && h.at ? `<span class="mu">No one is talking right now</span>` : j ? `<span>${esc((j.log || []).slice(-1)[0] || j.message || "Getting started…")}</span>` : t.parts.length ? `<span>${t.show ? esc(t.show) + ": " : "Last time: "}${t.parts.map(p => `${num(p.n)} ${esc(p.text)}`).join(", ")}</span>` : `<span class="mu">Work shows up here as it happens.</span>`);
+    put($("#lRead"), j ? `<div class="log">${(h && h.at ? (j.log || []).slice(-4) : (j.log || []).slice(-5, -1)).map(esc).join("<br>") || esc(MODE[j.mode] || "")}</div>` : `<span class="mu" style="color:#bcad9b">${t.parts.some(p => p.state === "look") ? `<a href="#/list">See what needs a look</a>` : ""}</span>`);
     put($("#lPast"), "");
   }
 }

@@ -989,6 +989,7 @@ impl Jobs {
                 j["status"] = json!("running");
                 j["stage"] = json!("Starting");
                 j["progress"] = json!(1);
+                j["heard"] = Value::Null;
                 j["message"] = json!("Starting");
                 j["started"] = json!(now_hms());
                 Some((j["item_id"].as_str().unwrap_or("").to_string(), j["mode"].as_str().unwrap_or("auto").to_string()))
@@ -1081,6 +1082,11 @@ impl Jobs {
 }
 
 /// Handle to the running job, for progress and log lines.
+/// How far into the video a job is listening (seconds), and what is being said there.
+pub fn hear(id: &str, at: f64, total: f64, text: &str) {
+    JOBS.with_job(id, |j| j["heard"] = json!({"at": at.round(), "total": total.round(), "text": text}));
+}
+
 pub struct Job {
     pub id: String,
     pub mode: String,
