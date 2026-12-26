@@ -133,12 +133,72 @@ pub fn untrack(pid: u32) {
 
 /// Stop every program the current job started (and anything they started).
 pub fn kill_tracked() {
-    let pids: Vec<u32> = std::mem::take(&mut *TRACKED.lock());
-    for pid in pids {
-        #[cfg(windows)]
-        let _ = command_with("taskkill", Priority::Low).args(["/F", "/T", "/PID", &pid.to_string()]).output();
-        #[cfg(not(windows))]
-        let _ = Command::new("kill").args(["-9", &pid.to_string()]).output();
+    std::mem::take(&mut *TRACKED.lock()).into_iter().for_each(kill);
+}
+
+fn kill(pid: u32) {
+    #[cfg(windows)]
+    let _ = command_with("taskkill", Priority::Low).args(["/F", "/T", "/PID", &pid.to_string()]).output();
+    #[cfg(not(windows))]
+    let _ = Command::new("kill").args(["-9", &pid.to_string()]).output();
+}
+
+/// Stops a program that doesn't get anywhere any more (a drive that stopped answering), so it can't hold up everything
+/// that waits. Slow is fine: only no progress at all for this long counts.
+pub struct Watch(std::sync::Arc<(parking_lot::Mutex<std::time::Instant>, std::sync::atomic::AtomicBool, std::sync::atomic::AtomicBool)>);
+
+pub fn watch(pid: u32, quiet: std::time::Duration) -> Watch {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let w = std::sync::Arc::new((parking_lot::Mutex::new(std::time::Instant::now()), AtomicBool::new(false), AtomicBool::new(false)));
+    let me = w.clone();
+    std::thread::spawn(move || {
+        while !me.1.load(SeqCst) {
+            if me.0.lock().elapsed() > quiet {
+                me.2.store(true, SeqCst);
+                kill(pid);
+                return;
+            }
+            std::thread::sleep((quiet / 10).min(std::time::Duration::from_secs(2)));
+        }
+    });
+    Watch(w)
+}
+
+impl Watch {
+    /// It got somewhere.
+    pub fn moved(&self) {
+        *self.0 .0.lock() = std::time::Instant::now();
+    }
+    pub fn stopped_it(&self) -> bool {
+        self.0 .2.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        self.0 .1.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_program_that_hangs_is_stopped_and_a_slow_one_is_not() {
+        let t = Instant::now();
+        let mut c = Command::new("sleep").arg("30").spawn().unwrap();
+        let w = watch(c.id(), Duration::from_millis(400));
+        c.wait().unwrap();
+        assert!(w.stopped_it() && t.elapsed() < Duration::from_secs(5));
+        let mut c = Command::new("sleep").arg("1").spawn().unwrap();
+        let w = watch(c.id(), Duration::from_millis(400));
+        for _ in 0..12 {
+            std::thread::sleep(Duration::from_millis(100));
+            w.moved();
+        }
+        assert!(c.wait().unwrap().success() && !w.stopped_it());
     }
 }
 
@@ -150,6 +210,17 @@ pub fn output(cmd: &mut Command) -> std::io::Result<std::process::Output> {
     let r = child.wait_with_output();
     untrack(pid);
     r
+}
+
+/// Like `output`, but it's stopped when it takes longer than this.
+pub fn output_within(cmd: &mut Command, limit: std::time::Duration) -> std::io::Result<std::process::Output> {
+    let child = cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn()?;
+    let pid = child.id();
+    track(pid);
+    let w = watch(pid, limit);
+    let r = child.wait_with_output();
+    untrack(pid);
+    if w.stopped_it() { Err(std::io::ErrorKind::TimedOut.into()) } else { r }
 }
 
 /// Like Command::status, but the program can be stopped by Cancel.

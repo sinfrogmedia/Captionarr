@@ -482,6 +482,16 @@ fn checksums(text: &str) -> Vec<String> {
         .filter(|m| m.len() == 32 && m.chars().all(|c| c.is_ascii_hexdigit())).collect()
 }
 
+/// No progress at all for this long: the drive is gone, not slow.
+const NO_ANSWER: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+const NO_DRIVE: &str = "The drive stopped answering — original left unchanged. Check the drive, then try again";
+
+/// How long going over a file may take on the slowest drive (half a MB a second).
+fn at_worst(size: u64) -> std::time::Duration {
+    std::time::Duration::from_secs(size / 500_000)
+}
+
 /// Write a copy of the video without the tracks in `out` (nothing is re-encoded), check it, and only then let it take
 /// the original's place. Err: why not; the original is as it was.
 #[allow(clippy::too_many_arguments)]
@@ -571,8 +581,15 @@ fn rewrite_inner(job: &Job, it: &Item, video: &str, info: &Value, fmt: &str, sta
         let _ = std::io::Read::read_to_end(&mut e, &mut s);
         String::from_utf8_lossy(&s).into_owned()
     }));
+    // (an .mp4 is gone over once more at the end, without a word about how far it is)
+    let watch = tools::watch(pid, if mp4 { NO_ANSWER + at_worst(size) } else { NO_ANSWER });
+    let mut at = String::new();
     if let Some(out) = child.stdout.take() {
         for line in BufReader::new(out).lines().map_while(|l| l.ok()) {
+            if line.starts_with("total_size=") && line != at {
+                at = line.clone();
+                watch.moved();
+            }
             if let Some(v) = line.strip_prefix("out_time_us=").or_else(|| line.strip_prefix("out_time_ms=")) {
                 if let (Ok(us), true) = (v.trim().parse::<f64>(), duration > 0.0) {
                     job.set(Some("Rewriting"), Some(8.0 + 82.0 * (us / 1e6 / duration).min(1.0)), None);
@@ -587,6 +604,11 @@ fn rewrite_inner(job: &Job, it: &Item, video: &str, info: &Value, fmt: &str, sta
         cleanup(&tmp);
         return Err("Cancelled".into());
     }
+    if watch.stopped_it() {
+        cleanup(&tmp);
+        return Err(NO_DRIVE.into());
+    }
+    drop(watch);
     if let (true, Some(e)) = (ok, read_errors(&errors)) {
         cleanup(&tmp);
         job.say(format!("ffmpeg says: {}", e.trim().chars().take(200).collect::<String>()));
@@ -623,7 +645,12 @@ fn rewrite_inner(job: &Job, it: &Item, video: &str, info: &Value, fmt: &str, sta
         let mut cmd = tools::command(tools::ffmpeg());
         cmd.args(["-nostdin", "-v", "error", "-i"]).arg(&tmp);
         streams(&new).filter(|s| is_media(s)).filter(summed).for_each(|s| { cmd.args(["-map", &format!("0:{}", s["index"])]); });
-        let after = tools::output(cmd.args(["-c", "copy", "-f", "streamhash", "-hash", "md5", "-"])).map(|o| checksums(&String::from_utf8_lossy(&o.stdout))).unwrap_or_default();
+        let Ok(read) = tools::output_within(cmd.args(["-c", "copy", "-f", "streamhash", "-hash", "md5", "-"]), NO_ANSWER + at_worst(size)) else {
+            cleanup(f);
+            cleanup(&tmp);
+            return Err(NO_DRIVE.into());
+        };
+        let after = checksums(&String::from_utf8_lossy(&read.stdout));
         let tracks = want.tracks.iter().filter(summed).count();
         if before.len() != tracks {
             // no answer that can be read isn't a difference: the other checks have to do then
